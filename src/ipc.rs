@@ -12,7 +12,7 @@
 
 use crate::proto::{self, envelope::Msg, AdmitResult};
 use crate::registry::{GroupEntry, Registry};
-use crate::types::{GroupId, MemSpec};
+use crate::types::MemSpec;
 use crate::wire::{envelope, read_frame, write_frame};
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -77,31 +77,42 @@ impl Drop for Server {
 fn handle_conn(stream: UnixStream, registry: Arc<Mutex<Registry>>, physical: u64) -> io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = std::io::BufReader::new(stream);
-    let mut owned: Option<GroupId> = None;
 
-    while let Some(env) = read_frame(&mut reader)? {
+    // A connection carries one fire-and-forget message then closes. A bare close is
+    // NOT a Goodbye: the host-side announce (runsc) always closes immediately after a
+    // Hello and sends an explicit Goodbye on a separate connection at teardown. So
+    // only an explicit Goodbye removes a group; a disconnect (EOF or reset) is normal.
+    loop {
+        let env = match read_frame(&mut reader) {
+            Ok(Some(env)) => env,
+            Ok(None) => break,                    // clean EOF
+            Err(e) if is_disconnect(&e) => break, // client reset after sending; expected
+            Err(e) => return Err(e),
+        };
         match env.msg {
             Some(Msg::Hello(h)) => {
-                let (result, ack) = apply_hello(&registry, physical, &h);
-                if result == AdmitResult::Admitted {
-                    owned = Some(h.group_id);
+                let (_result, ack) = apply_hello(&registry, physical, &h);
+                // The client usually closes before reading the ack (fire-and-forget),
+                // so a broken-pipe/reset here is expected — the upsert already happened.
+                match write_frame(&mut writer, &envelope(Msg::HelloAck(ack))) {
+                    Ok(()) => {}
+                    Err(e) if is_disconnect(&e) => break,
+                    Err(e) => return Err(e),
                 }
-                write_frame(&mut writer, &envelope(Msg::HelloAck(ack)))?;
             }
             Some(Msg::Update(u)) => apply_update(&registry, &u),
             Some(Msg::Goodbye(g)) => {
                 registry.lock().unwrap().remove(g.group_id);
-                owned = None;
                 break;
             }
             _ => {} // a client-sent HelloAck is not expected server-side
         }
     }
-
-    if let Some(g) = owned {
-        registry.lock().unwrap().remove(g); // connection close == Goodbye
-    }
     Ok(())
+}
+
+fn is_disconnect(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
 }
 
 fn apply_hello(
@@ -163,6 +174,7 @@ fn apply_update(registry: &Arc<Mutex<Registry>>, u: &proto::Update) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::GroupId;
     use crate::wire::Client;
     use std::time::Duration;
 
@@ -198,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn hello_registers_acks_and_disconnect_removes() {
+    fn hello_registers_and_survives_disconnect() {
         let reg = Arc::new(Mutex::new(Registry::new()));
         let (path, th) = serve_one(reg.clone(), 100 * MIB);
 
@@ -210,9 +222,24 @@ mod tests {
         assert_eq!(reg.lock().unwrap().len(), 1);
         assert_eq!(reg.lock().unwrap().reserved_bytes(), 10 * MIB + 5 * MIB);
 
-        drop(client); // close == Goodbye
+        drop(client); // a bare close is NOT a Goodbye (host-side announce is fire-and-forget)
         th.join().unwrap();
-        assert_eq!(reg.lock().unwrap().len(), 0, "group removed on disconnect");
+        assert_eq!(reg.lock().unwrap().len(), 1, "group survives a bare disconnect");
+    }
+
+    #[test]
+    fn explicit_goodbye_removes() {
+        let reg = Arc::new(Mutex::new(Registry::new()));
+        let (path, th) = serve_one(reg.clone(), 100 * MIB);
+
+        let mut client = Client::connect(&path).unwrap();
+        client.hello(hello(7, 10 * MIB, 5 * MIB)).unwrap();
+        assert_eq!(reg.lock().unwrap().len(), 1);
+
+        client.goodbye(7).unwrap(); // only an explicit Goodbye removes the group
+        drop(client);
+        th.join().unwrap();
+        assert_eq!(reg.lock().unwrap().len(), 0, "explicit Goodbye removes the group");
     }
 
     #[test]
