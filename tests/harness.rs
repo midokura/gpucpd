@@ -26,6 +26,7 @@ fn hello(group: u64, tier: u32, cap: u64, floor: u64) -> proto::Hello {
         tier,
         weight: 100,
         tsg_ids: vec![group * 10],
+        sentry_pid: 0,
     }
 }
 

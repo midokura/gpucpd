@@ -40,6 +40,7 @@ fn main() {
             tier: 1,
             weight: 100,
             tsg_ids: vec![group * 10, group * 10 + 1],
+            sentry_pid: 0,
         };
         match c.hello(h) {
             Ok(ack) => eprintln!(

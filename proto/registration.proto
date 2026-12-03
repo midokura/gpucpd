@@ -28,6 +28,7 @@ message Hello {
   uint32 tier             = 7;   // lower = evicted first
   uint32 weight           = 8;   // fair-share weight
   repeated uint64 tsg_ids = 9;   // may be empty initially
+  uint32 sentry_pid       = 10;  // the Sentry's host pid; the compute enforcer keys on it
 }
 
 enum AdmitResult {

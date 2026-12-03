@@ -127,15 +127,24 @@ fn apply_hello(
     let result = if would > physical {
         AdmitResult::DeniedPinnedOvercommit
     } else {
+        // Hello is an upsert: every container of a pod announces the SAME group_id
+        // (the sandbox id), so accumulate gpu_uuids rather than replace them.
+        let mut gpu_uuids = reg.get(h.group_id).map(|e| e.gpu_uuids.clone()).unwrap_or_default();
+        for u in &h.gpu_uuid {
+            if !gpu_uuids.contains(u) {
+                gpu_uuids.push(u.clone());
+            }
+        }
         reg.upsert(GroupEntry {
             group: h.group_id,
             container_id: h.container_id.clone(),
-            gpu_uuids: h.gpu_uuid.clone(),
+            gpu_uuids,
             tsg_ids: h.tsg_ids.clone(),
             tier: h.tier,
             weight: h.weight as u64,
             managed: MemSpec { cap: m.cap, floor: m.floor },
             pinned_cap: h.pinned_cap,
+            sentry_pid: h.sentry_pid,
         });
         AdmitResult::Admitted
     };
@@ -191,6 +200,7 @@ mod tests {
             tier: 0,
             weight: 100,
             tsg_ids: vec![group * 10],
+            sentry_pid: 0,
         }
     }
 

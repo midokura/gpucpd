@@ -18,6 +18,9 @@ pub struct GroupEntry {
     pub managed: MemSpec,
     /// Hard pinned cap (bytes), for the Σ-admission invariant only.
     pub pinned_cap: u64,
+    /// The Sentry's host PID. The compute enforcer (/proc/driver/nvidia/gpusched)
+    /// keys on it — the driver resolves pid -> TSGs. 0 until a Hello carries it.
+    pub sentry_pid: u32,
 }
 
 #[derive(Default)]
@@ -86,6 +89,7 @@ mod tests {
             weight: 100,
             managed: MemSpec { cap: 0, floor },
             pinned_cap: pinned,
+            sentry_pid: 0,
         }
     }
 
