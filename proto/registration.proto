@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+// P0 sandbox <-> daemon registration protocol (ADR-0001).
+// Wire: length-prefixed frames of these messages over the daemon's UDS.
+// The sandbox (nvproxy) is the client; the daemon is the server. Connection
+// close == Goodbye. Every message carries protocol_version; the daemon supports
+// a compat range and degrades (fail-open), never rejects, on mismatch.
+//
+// This file is the contract. The P0 Rust skeleton is std-only (no prost/protoc
+// in this environment yet); codegen is wired in P2 with the Sentry client.
+
+package gpucp.registration.v1;
+
+message MemSpec {
+  uint64 cap   = 1; // managed residency cap, bytes; 0 = uncapped
+  uint64 floor = 2; // protected floor, bytes; 0 = none
+}
+
+// Sent after nvproxy has enrolled the va_space into group_id (group exists
+// in-kernel before the daemon is told to control it).
+message Hello {
+  uint32 protocol_version = 1;
+  string container_id     = 2;
+  uint64 group_id         = 3;   // self-assigned by nvproxy, already enrolled
+  repeated string gpu_uuid = 4;  // GPU(s) this sandbox is placed on
+  MemSpec managed         = 5;
+  uint64 pinned_cap       = 6;   // hard; for the Sigma-admission invariant
+  uint32 tier             = 7;   // lower = evicted first
+  uint32 weight           = 8;   // fair-share weight
+  repeated uint64 tsg_ids = 9;   // may be empty initially
+}
+
+enum AdmitResult {
+  ADMIT_RESULT_UNSPECIFIED = 0;
+  ADMITTED                 = 1;
+  DENIED_PINNED_OVERCOMMIT = 2; // Sigma pinned + Sigma floors would exceed physical
+}
+
+message HelloAck {
+  AdmitResult result     = 1; // managed is ALWAYS admitted; this gates pinned only
+  string      reason     = 2;
+  uint32      assigned_tier   = 3;
+  uint32      assigned_weight = 4;
+}
+
+// Amend mutable facts without a full re-Hello.
+message Update {
+  uint64 group_id            = 1;
+  repeated uint64 add_tsg_ids = 2;
+  repeated uint64 del_tsg_ids = 3;
+  MemSpec managed            = 4; // optional live cap/floor change
+}
+
+message Goodbye {
+  uint64 group_id = 1;
+}
+
+message Envelope {
+  oneof msg {
+    Hello    hello     = 1;
+    HelloAck hello_ack = 2;
+    Update   update    = 3;
+    Goodbye  goodbye   = 4;
+  }
+}

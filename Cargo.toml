@@ -1,0 +1,29 @@
+[package]
+name = "gpucpd"
+version = "0.0.1"
+edition = "2021"
+description = "GPU control-plane daemon: scheduler + time-slicing + gmem swapping (ADR-0001)"
+license = "Apache-2.0"
+
+# The scheduler core is std-only. The P0 IPC uses protobuf (prost) over a UDS,
+# with a threaded accept loop (no async runtime needed at this connection count).
+# protoc comes from protoc-bin-vendored at build time — no system protoc required.
+
+[lib]
+name = "gpucpd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpucpd"
+path = "src/main.rs"
+
+[dependencies]
+prost = "0.13"
+libc = "0.2"
+
+[build-dependencies]
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+
+[profile.release]
+lto = "thin"

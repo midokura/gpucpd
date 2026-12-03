@@ -1,0 +1,136 @@
+//! `gpucpd` — GPU control-plane daemon entry point.
+//!
+//! Binds the P0 registration server (sandboxes register over the UDS), and runs
+//! the control loop: each period, read every tenant's stats, plan the joint
+//! directives, then either log them (`--shadow`) or enact them (gmem cap +
+//! compute detach/attach). The P1 kernel gmem backend and the real stat source
+//! (direct kernel reads / the Go broker's reports in shadow) land next; today the
+//! stat source is `FakeGmem`.
+
+use gpucpd::compute::{ComputeControl, NullCompute};
+use gpucpd::ipc::Server;
+use gpucpd::registry::Registry;
+use gpucpd::sched::gcgroup::{self, Compute, Controller};
+use gpucpd::swap::{DevGmemctl, FakeGmem, GmemControl};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const MIB: u64 = 1 << 20;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let shadow = args.iter().any(|a| a == "--shadow");
+    let physical = arg_u64(&args, "--physical-mib=").map(|m| m * MIB).unwrap_or(45_486 * MIB);
+    let socket = arg_str(&args, "--socket=").unwrap_or_else(default_socket);
+    let interval = Duration::from_millis(arg_u64(&args, "--interval-ms=").unwrap_or(1000));
+    let max_ticks = arg_u64(&args, "--ticks="); // None => run forever (daemon)
+
+    eprintln!("gpucpd 0.0.1 — GPU control-plane daemon (ADR-0001)");
+    eprintln!("  mode:     {}", if shadow { "shadow (plan only, do NOT enact)" } else { "enact" });
+    eprintln!("  physical: {} MiB", physical / MIB);
+
+    let registry = Arc::new(Mutex::new(Registry::new()));
+
+    match Server::bind(&socket, registry.clone(), physical) {
+        Ok(server) => {
+            eprintln!("  socket:   {socket} (awaiting Hello)");
+            thread::spawn(move || server.serve());
+        }
+        Err(e) => eprintln!("  socket:   FAILED to bind {socket}: {e} (continuing without IPC)"),
+    }
+
+    let mut ctrl = Controller::new(physical);
+    ctrl.set_device_headroom_per_container(gcgroup::DEFAULT_DEVICE_HEADROOM_PER_CONTAINER);
+    ctrl.set_convergence(
+        gcgroup::DEFAULT_CONVERGENCE_BAND,
+        gcgroup::DEFAULT_CAP_TRIM_TOLERANCE,
+        gcgroup::DEFAULT_SWAP_IN_SLACK,
+    );
+    // Stats source: the real P1 device when --gmemctl=<path> is given, else the fake.
+    let mut gmem: Box<dyn GmemControl> = match arg_str(&args, "--gmemctl=") {
+        Some(path) => match DevGmemctl::open(&path) {
+            Ok(d) => {
+                eprintln!("  gmem:     {path} (DevGmemctl)");
+                Box::new(d)
+            }
+            Err(e) => {
+                eprintln!("  gmem:     FAILED to open {path}: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => {
+            eprintln!("  gmem:     FakeGmem (no --gmemctl; stats are 0)");
+            Box::new(FakeGmem::new())
+        }
+    };
+    let mut compute: Box<dyn ComputeControl> = Box::new(NullCompute);
+
+    let mut n = 0u64;
+    loop {
+        tick(&mut ctrl, &registry, gmem.as_mut(), compute.as_mut(), shadow);
+        n += 1;
+        if let Some(max) = max_ticks {
+            if n >= max {
+                break;
+            }
+        }
+        thread::sleep(interval);
+    }
+}
+
+/// One control period over the live registry.
+fn tick(
+    ctrl: &mut Controller,
+    registry: &Arc<Mutex<Registry>>,
+    gmem: &mut dyn GmemControl,
+    compute: &mut dyn ComputeControl,
+    shadow: bool,
+) {
+    let groups = registry.lock().unwrap().groups();
+
+    // In Path 2 the daemon reads all groups' counters directly from the kernel.
+    let mut stats = HashMap::new();
+    for g in &groups {
+        if let Ok(s) = gmem.read_group(g.id) {
+            stats.insert(g.id, s);
+        }
+    }
+
+    let directives = ctrl.plan(&groups, &stats);
+    for d in &directives {
+        if shadow {
+            eprintln!(
+                "[shadow] group={} compute={:?} evict={}MiB swap_in={}",
+                d.group,
+                d.compute,
+                d.evict_bytes / MIB,
+                d.swap_in
+            );
+            continue;
+        }
+        let tsgs = registry.lock().unwrap().tsgs(d.group);
+        let _ = match d.compute {
+            Compute::Detached => compute.detach(d.group, &tsgs),
+            Compute::Active => compute.attach(d.group, &tsgs),
+        };
+        // (evict_bytes -> absolute cap translation + swap-in enaction land in P2.)
+        let _ = gmem.set_group_limit(d.group, 0, 0);
+    }
+}
+
+fn default_socket() -> String {
+    match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(dir) if !dir.is_empty() => format!("{dir}/gpucpd.sock"),
+        _ => "/tmp/gpucpd.sock".to_string(),
+    }
+}
+
+fn arg_str(args: &[String], prefix: &str) -> Option<String> {
+    args.iter().find_map(|a| a.strip_prefix(prefix).map(|s| s.to_string()))
+}
+
+fn arg_u64(args: &[String], prefix: &str) -> Option<u64> {
+    args.iter().find_map(|a| a.strip_prefix(prefix).and_then(|s| s.parse().ok()))
+}
