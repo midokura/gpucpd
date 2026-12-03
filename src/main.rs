@@ -28,6 +28,16 @@ fn main() {
     let interval = Duration::from_millis(arg_u64(&args, "--interval-ms=").unwrap_or(1000));
     let max_ticks = arg_u64(&args, "--ticks="); // None => run forever (daemon)
 
+    // Safety: enact mode is not implemented yet (the evict_bytes -> absolute-cap gmem
+    // translation and compute enaction are P2/P3). Enacting today could only CLEAR the
+    // caps runsc set, never set them, so refuse to run without --shadow until it lands.
+    if !shadow {
+        eprintln!("gpucpd: REFUSING to start without --shadow.");
+        eprintln!("Enact mode is not implemented yet (P2/P3); running it could only clear");
+        eprintln!("the caps runsc set, never set them. Re-run with --shadow (plan + log).");
+        std::process::exit(2);
+    }
+
     eprintln!("gpucpd 0.0.1 — GPU control-plane daemon (ADR-0001)");
     eprintln!("  mode:     {}", if shadow { "shadow (plan only, do NOT enact)" } else { "enact" });
     eprintln!("  physical: {} MiB", physical / MIB);
@@ -147,8 +157,10 @@ fn tick(
             Compute::Detached => compute.detach(d.group, &tsgs),
             Compute::Active => compute.attach(d.group, &tsgs),
         };
-        // (evict_bytes -> absolute cap translation + swap-in enaction land in P2.)
-        let _ = gmem.set_group_limit(d.group, 0, 0);
+        // No gmem write yet: enact needs the evict_bytes -> absolute-cap translation
+        // (P2), and must NEVER write limit 0 (= uncapped), which would clear the cap
+        // runsc set. main() refuses to start without --shadow until that lands, so this
+        // path is currently unreachable and deliberately performs no gmem write.
     }
 }
 
