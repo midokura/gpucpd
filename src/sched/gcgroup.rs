@@ -57,40 +57,22 @@ pub struct Directive {
     pub swap_in: bool,
 }
 
-/// Translate a directive's `evict_bytes` (relative to the last reported residency)
-/// into the ABSOLUTE residency cap to write via the P1 gmem `SET` ioctl this tick.
-///
-/// This is re-derived and re-asserted EVERY tick, not only on change: each new
-/// process in a sandbox re-enrolls at `UVM_INITIALIZE` and resets the group's
-/// kernel limit to the pod's static cap, so a one-shot write would be silently
-/// raised again moments later (gvisor-fury design note).
-///
-/// Invariants, in order:
-///
-/// * Not squeezing (`evict_bytes == 0`): re-assert the pod's own quota
-///   `managed.cap` (0 = uncapped — the pod has no quota). This also enacts
-///   swap-in: raising the cap back to the quota lets evicted pages fault in.
-/// * Squeezing: target residency = `resident - evict_bytes`, but never below the
-///   protected `floor`, never ABOVE the pod quota `managed.cap` (the pod's quota
-///   is the ceiling; the daemon only modulates below it), and never `0` — the
-///   kernel reads a `0` limit as "uncapped", the opposite of a squeeze — so a
-///   full evict pins at 1 byte, forcing the kernel to shed the rest.
-pub fn desired_cap(resident: u64, evict_bytes: u64, managed: MemSpec) -> u64 {
-    if evict_bytes == 0 {
-        return managed.cap;
-    }
-    let mut cap = resident.saturating_sub(evict_bytes).max(managed.floor);
-    if managed.cap != 0 {
-        cap = cap.min(managed.cap);
-    }
-    cap.max(1)
-}
+/// The smallest residency cap a squeeze may set: one UVM root chunk (2 MiB).
+/// A smaller cap makes the kernel evictor shed everything down to a sub-chunk,
+/// which the Go `applyMemDirective` deliberately avoided (`gmemMinSqueezeBytes`).
+pub const GMEM_MIN_SQUEEZE_BYTES: u64 = 2 << 20;
 
 pub struct Controller {
     mem: MemSched,
     swap_in_slack: u64,
     /// Consecutive periods each group has been classified swapped-out-below-floor.
     preempted_periods: HashMap<GroupId, u32>,
+    /// The absolute cap currently enforced on each group (`managedEnforced` in the
+    /// Go port). STATEFUL: a squeeze persists across the no-op ticks that follow it,
+    /// and only an explicit swap-in restores the quota — otherwise an over-pressure
+    /// node oscillates evict -> restore -> regrow and pages the working set across
+    /// PCIe every couple of periods, defeating the convergence/swap-in-slack logic.
+    enforced: HashMap<GroupId, u64>,
 }
 
 impl Controller {
@@ -99,7 +81,45 @@ impl Controller {
             mem: MemSched::new(physical),
             swap_in_slack: 0,
             preempted_periods: HashMap::new(),
+            enforced: HashMap::new(),
         }
+    }
+
+    /// The ABSOLUTE residency cap to write via the P1 gmem `SET` ioctl this tick,
+    /// re-asserted EVERY tick (each new process re-enrolls at `UVM_INITIALIZE` and
+    /// resets the kernel limit to the pod static cap, so a one-shot write is
+    /// silently raised again). Stateful, matching Go `applyMemDirective`:
+    ///
+    /// * `evict_bytes > 0` — squeeze: target `resident - evict_bytes`, clamped to
+    ///   `[max(floor, 2 MiB), managed.cap]` (the pod quota is the ceiling; `cap == 0`
+    ///   means uncapped, so no upper clamp). Never a `0` "uncapped" write.
+    /// * `swap_in` — the ONLY path that raises the cap: restore the quota `managed.cap`.
+    /// * otherwise — HOLD the previously enforced value (leave the squeeze in place).
+    ///
+    /// A group not yet squeezed defaults to its quota `managed.cap`.
+    pub fn enforced_cap(
+        &mut self,
+        group: GroupId,
+        evict_bytes: u64,
+        swap_in: bool,
+        resident: u64,
+        managed: MemSpec,
+    ) -> u64 {
+        let prev = self.enforced.get(&group).copied().unwrap_or(managed.cap);
+        let next = if evict_bytes > 0 {
+            let mut cap =
+                resident.saturating_sub(evict_bytes).max(managed.floor).max(GMEM_MIN_SQUEEZE_BYTES);
+            if managed.cap != 0 {
+                cap = cap.min(managed.cap); // the pod quota is the ceiling
+            }
+            cap
+        } else if swap_in {
+            managed.cap
+        } else {
+            prev // hold the squeeze
+        };
+        self.enforced.insert(group, next);
+        next
     }
 
     pub fn set_device_headroom_per_container(&mut self, bytes: u64) {
@@ -177,6 +197,7 @@ impl Controller {
         // Drop persistence state for groups no longer present.
         let live: std::collections::HashSet<GroupId> = groups.iter().map(|g| g.id).collect();
         self.preempted_periods.retain(|k, _| live.contains(k));
+        self.enforced.retain(|k, _| live.contains(k));
 
         out
     }
@@ -199,20 +220,46 @@ mod tests {
     }
 
     #[test]
-    fn desired_cap_translates_evict_to_absolute_cap() {
-        let m = |cap, floor| MemSpec { cap, floor };
-        // Not squeezing: re-assert the pod quota (0 = uncapped).
-        assert_eq!(desired_cap(80 * MIB, 0, m(100 * MIB, 0)), 100 * MIB);
-        assert_eq!(desired_cap(80 * MIB, 0, m(0, 0)), 0, "uncapped pod stays uncapped");
-        // Squeezing: absolute target = resident - evict.
-        assert_eq!(desired_cap(100 * MIB, 30 * MIB, m(0, 0)), 70 * MIB);
+    fn enforced_cap_holds_squeeze_until_swap_in() {
+        // The core fix: a squeeze persists across no-op ticks; only swap_in restores.
+        let mut c = Controller::new(1000 * MIB);
+        let m = MemSpec { cap: 100 * MIB, floor: 0 };
+        assert_eq!(c.enforced_cap(1, 30 * MIB, false, 100 * MIB, m), 70 * MIB, "evict squeezes");
+        assert_eq!(c.enforced_cap(1, 0, false, 70 * MIB, m), 70 * MIB, "no-op HOLDS the squeeze");
+        assert_eq!(c.enforced_cap(1, 0, false, 70 * MIB, m), 70 * MIB, "still held");
+        assert_eq!(c.enforced_cap(1, 0, true, 70 * MIB, m), 100 * MIB, "swap_in restores the quota");
+        assert_eq!(c.enforced_cap(1, 0, false, 100 * MIB, m), 100 * MIB, "then holds the restored value");
+    }
+
+    #[test]
+    fn enforced_cap_defaults_to_quota_until_squeezed() {
+        let mut c = Controller::new(1000 * MIB);
+        let m = MemSpec { cap: 100 * MIB, floor: 0 };
+        // Never squeezed: a no-op tick re-asserts the pod quota (0 = uncapped).
+        assert_eq!(c.enforced_cap(1, 0, false, 10 * MIB, m), 100 * MIB);
+        assert_eq!(c.enforced_cap(2, 0, false, 10 * MIB, MemSpec { cap: 0, floor: 0 }), 0);
+    }
+
+    #[test]
+    fn enforced_cap_clamps_floor_quota_and_min_squeeze() {
+        let mut c = Controller::new(1000 * MIB);
         // Never below the floor.
-        assert_eq!(desired_cap(100 * MIB, 90 * MIB, m(0, 20 * MIB)), 20 * MIB);
-        // Never above the pod quota, even if resident briefly overshot it.
-        assert_eq!(desired_cap(200 * MIB, 10 * MIB, m(100 * MIB, 0)), 100 * MIB);
-        // A full evict with no floor pins at 1 byte, never 0 (= uncapped).
-        assert_eq!(desired_cap(50 * MIB, 50 * MIB, m(0, 0)), 1);
-        assert_eq!(desired_cap(50 * MIB, 999 * MIB, m(0, 0)), 1, "over-evict clamps, not wraps");
+        assert_eq!(c.enforced_cap(1, 90 * MIB, false, 100 * MIB, MemSpec { cap: 0, floor: 20 * MIB }), 20 * MIB);
+        // Never above the pod quota, even if resident overshot it.
+        assert_eq!(c.enforced_cap(2, 10 * MIB, false, 200 * MIB, MemSpec { cap: 100 * MIB, floor: 0 }), 100 * MIB);
+        // A full evict floors at 2 MiB (one UVM root chunk), never 0/1 byte.
+        assert_eq!(c.enforced_cap(3, 50 * MIB, false, 50 * MIB, MemSpec { cap: 0, floor: 0 }), GMEM_MIN_SQUEEZE_BYTES);
+        assert_eq!(c.enforced_cap(4, 999 * MIB, false, 50 * MIB, MemSpec { cap: 0, floor: 0 }), GMEM_MIN_SQUEEZE_BYTES);
+    }
+
+    #[test]
+    fn enforced_cap_pruned_when_group_leaves() {
+        // A restarted group id must not inherit its predecessor's squeeze.
+        let mut c = Controller::new(1000 * MIB);
+        let m = MemSpec { cap: 100 * MIB, floor: 0 };
+        c.enforced_cap(1, 30 * MIB, false, 100 * MIB, m); // squeeze group 1
+        c.plan(&[g(2, 100 * MIB, 0)], &HashMap::new()); // group 1 no longer present -> pruned
+        assert_eq!(c.enforced_cap(1, 0, false, 100 * MIB, m), 100 * MIB, "fresh group 1 defaults to quota");
     }
 
     #[test]

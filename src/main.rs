@@ -164,16 +164,18 @@ fn tick(
             );
             continue;
         }
-        // Memory: re-assert the absolute residency cap this tick. desired_cap never
-        // writes a 0 "uncapped" limit while squeezing and never exceeds the pod quota,
-        // so this can only modulate a tenant below the cap runsc enrolled it with.
+        // Memory: re-assert the absolute residency cap this tick. enforced_cap is
+        // stateful — a squeeze is held across no-op ticks and only swap_in restores
+        // the quota — never writes a 0 "uncapped" limit while squeezing, and never
+        // exceeds the pod quota, so this can only modulate a tenant below the cap
+        // runsc enrolled it with.
         let managed = groups
             .iter()
             .find(|g| g.id == d.group)
             .map(|g| g.managed)
             .unwrap_or_default();
         let resident = stats.get(&d.group).map(|s| s.resident).unwrap_or(0);
-        let cap = gcgroup::desired_cap(resident, d.evict_bytes, managed);
+        let cap = ctrl.enforced_cap(d.group, d.evict_bytes, d.swap_in, resident, managed);
         if let Err(e) = gmem.set_group_limit(d.group, cap, managed.floor) {
             eprintln!("gpucpd: set_group_limit(group={} cap={} floor={}) failed: {e}", d.group, cap, managed.floor);
         }
