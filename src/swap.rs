@@ -190,7 +190,7 @@ impl GmemControl for DevGmemctl {
 
 fn status(rm_status: u32) -> io::Result<()> {
     if rm_status != 0 {
-        return Err(io::Error::new(io::ErrorKind::Other, format!("gmemctl rmStatus {rm_status:#x}")));
+        return Err(io::Error::other(format!("gmemctl rmStatus {rm_status:#x}")));
     }
     Ok(())
 }

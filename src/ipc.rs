@@ -120,7 +120,7 @@ fn apply_hello(
     physical: u64,
     h: &proto::Hello,
 ) -> (AdmitResult, proto::HelloAck) {
-    let m = h.managed.clone().unwrap_or_default();
+    let m = h.managed.unwrap_or_default();
 
     let mut reg = registry.lock().unwrap();
     let would = reg.reserved_bytes() + h.pinned_cap + m.floor;

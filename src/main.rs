@@ -28,18 +28,14 @@ fn main() {
     let interval = Duration::from_millis(arg_u64(&args, "--interval-ms=").unwrap_or(1000));
     let max_ticks = arg_u64(&args, "--ticks="); // None => run forever (daemon)
 
-    // Safety: enact mode is not implemented yet (the evict_bytes -> absolute-cap gmem
-    // translation and compute enaction are P2/P3). Enacting today could only CLEAR the
-    // caps runsc set, never set them, so refuse to run without --shadow until it lands.
-    if !shadow {
-        eprintln!("gpucpd: REFUSING to start without --shadow.");
-        eprintln!("Enact mode is not implemented yet (P2/P3); running it could only clear");
-        eprintln!("the caps runsc set, never set them. Re-run with --shadow (plan + log).");
-        std::process::exit(2);
-    }
+    // Enact is the default: memory is enacted via the P1 gmem SET ioctl
+    // (evict_bytes -> absolute cap, re-asserted every tick, never above the pod
+    // quota, never a 0 "uncapped" write — see gcgroup::desired_cap). `--shadow`
+    // is now an opt-in mode that only plans and logs (for diffing against the Go
+    // broker), and never touches the device.
 
     eprintln!("gpucpd 0.0.1 — GPU control-plane daemon (ADR-0001)");
-    eprintln!("  mode:     {}", if shadow { "shadow (plan only, do NOT enact)" } else { "enact" });
+    eprintln!("  mode:     {}", if shadow { "shadow (plan + log only, do NOT enact)" } else { "enact (memory)" });
     eprintln!("  physical: {} MiB", physical / MIB);
 
     let registry = Arc::new(Mutex::new(Registry::new()));
@@ -152,15 +148,28 @@ fn tick(
             );
             continue;
         }
+        // Memory: re-assert the absolute residency cap this tick. desired_cap never
+        // writes a 0 "uncapped" limit while squeezing and never exceeds the pod quota,
+        // so this can only modulate a tenant below the cap runsc enrolled it with.
+        let managed = groups
+            .iter()
+            .find(|g| g.id == d.group)
+            .map(|g| g.managed)
+            .unwrap_or_default();
+        let resident = stats.get(&d.group).map(|s| s.resident).unwrap_or(0);
+        let cap = gcgroup::desired_cap(resident, d.evict_bytes, managed);
+        if let Err(e) = gmem.set_group_limit(d.group, cap, managed.floor) {
+            eprintln!("gpucpd: set_group_limit(group={} cap={} floor={}) failed: {e}", d.group, cap, managed.floor);
+        }
+
+        // Compute: the memory-coupling detach/attach (preempt a swapped-out tenant to
+        // stop the GPU stall). Credit-based compute fair-share lands in the compute
+        // module (keyed on the Sentry host pid); NullCompute is a no-op until then.
         let tsgs = registry.lock().unwrap().tsgs(d.group);
         let _ = match d.compute {
             Compute::Detached => compute.detach(d.group, &tsgs),
             Compute::Active => compute.attach(d.group, &tsgs),
         };
-        // No gmem write yet: enact needs the evict_bytes -> absolute-cap translation
-        // (P2), and must NEVER write limit 0 (= uncapped), which would clear the cap
-        // runsc set. main() refuses to start without --shadow until that lands, so this
-        // path is currently unreachable and deliberately performs no gmem write.
     }
 }
 
@@ -177,4 +186,65 @@ fn arg_str(args: &[String], prefix: &str) -> Option<String> {
 
 fn arg_u64(args: &[String], prefix: &str) -> Option<u64> {
     args.iter().find_map(|a| a.strip_prefix(prefix).and_then(|s| s.parse().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpucpd::registry::GroupEntry;
+    use gpucpd::types::{GroupStats, MemSpec};
+
+    fn reg_with(group: GroupId, managed: MemSpec) -> Arc<Mutex<Registry>> {
+        let reg = Arc::new(Mutex::new(Registry::new()));
+        reg.lock().unwrap().upsert(GroupEntry {
+            group,
+            container_id: format!("c{group}"),
+            gpu_uuids: vec![],
+            tsg_ids: vec![],
+            tier: 1,
+            weight: 100,
+            managed,
+            pinned_cap: 0,
+            sentry_pid: 0,
+        });
+        reg
+    }
+
+    #[test]
+    fn enact_reasserts_pod_cap_when_not_squeezing() {
+        // Well under any pressure => no evict => the absolute cap written is the
+        // pod's own quota, re-asserted this tick (defeats a new process's reset).
+        let reg = reg_with(1, MemSpec { cap: 100 << 20, floor: 0 });
+        let mut fake = FakeGmem::new();
+        fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
+        let mut ctrl = Controller::new(10_000 << 20);
+        let mut compute = NullCompute;
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, false);
+        assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)), "re-asserts the pod quota");
+    }
+
+    #[test]
+    fn enact_squeezes_within_quota_never_uncapped() {
+        // Resident over the pod's own cap => trimmed toward it; the cap written is
+        // >0 (never a 0 "uncapped" write) and never above the quota.
+        let reg = reg_with(1, MemSpec { cap: 50 << 20, floor: 0 });
+        let mut fake = FakeGmem::new();
+        fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
+        let mut ctrl = Controller::new(10_000 << 20);
+        let mut compute = NullCompute;
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, false);
+        let (cap, _floor) = fake.applied_limit(1).expect("a cap was written");
+        assert!(cap > 0 && cap <= (50 << 20), "squeezed within quota, never uncapped: {cap}");
+    }
+
+    #[test]
+    fn shadow_mode_writes_no_cap() {
+        let reg = reg_with(1, MemSpec { cap: 50 << 20, floor: 0 });
+        let mut fake = FakeGmem::new();
+        fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
+        let mut ctrl = Controller::new(10_000 << 20);
+        let mut compute = NullCompute;
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, true); // shadow
+        assert_eq!(fake.applied_limit(1), None, "shadow mode must not touch the device");
+    }
 }

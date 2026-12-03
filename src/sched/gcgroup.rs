@@ -57,6 +57,35 @@ pub struct Directive {
     pub swap_in: bool,
 }
 
+/// Translate a directive's `evict_bytes` (relative to the last reported residency)
+/// into the ABSOLUTE residency cap to write via the P1 gmem `SET` ioctl this tick.
+///
+/// This is re-derived and re-asserted EVERY tick, not only on change: each new
+/// process in a sandbox re-enrolls at `UVM_INITIALIZE` and resets the group's
+/// kernel limit to the pod's static cap, so a one-shot write would be silently
+/// raised again moments later (gvisor-fury design note).
+///
+/// Invariants, in order:
+///
+/// * Not squeezing (`evict_bytes == 0`): re-assert the pod's own quota
+///   `managed.cap` (0 = uncapped — the pod has no quota). This also enacts
+///   swap-in: raising the cap back to the quota lets evicted pages fault in.
+/// * Squeezing: target residency = `resident - evict_bytes`, but never below the
+///   protected `floor`, never ABOVE the pod quota `managed.cap` (the pod's quota
+///   is the ceiling; the daemon only modulates below it), and never `0` — the
+///   kernel reads a `0` limit as "uncapped", the opposite of a squeeze — so a
+///   full evict pins at 1 byte, forcing the kernel to shed the rest.
+pub fn desired_cap(resident: u64, evict_bytes: u64, managed: MemSpec) -> u64 {
+    if evict_bytes == 0 {
+        return managed.cap;
+    }
+    let mut cap = resident.saturating_sub(evict_bytes).max(managed.floor);
+    if managed.cap != 0 {
+        cap = cap.min(managed.cap);
+    }
+    cap.max(1)
+}
+
 pub struct Controller {
     mem: MemSched,
     swap_in_slack: u64,
@@ -167,6 +196,23 @@ mod tests {
     }
     fn find(ds: &[Directive], id: GroupId) -> Directive {
         *ds.iter().find(|d| d.group == id).unwrap()
+    }
+
+    #[test]
+    fn desired_cap_translates_evict_to_absolute_cap() {
+        let m = |cap, floor| MemSpec { cap, floor };
+        // Not squeezing: re-assert the pod quota (0 = uncapped).
+        assert_eq!(desired_cap(80 * MIB, 0, m(100 * MIB, 0)), 100 * MIB);
+        assert_eq!(desired_cap(80 * MIB, 0, m(0, 0)), 0, "uncapped pod stays uncapped");
+        // Squeezing: absolute target = resident - evict.
+        assert_eq!(desired_cap(100 * MIB, 30 * MIB, m(0, 0)), 70 * MIB);
+        // Never below the floor.
+        assert_eq!(desired_cap(100 * MIB, 90 * MIB, m(0, 20 * MIB)), 20 * MIB);
+        // Never above the pod quota, even if resident briefly overshot it.
+        assert_eq!(desired_cap(200 * MIB, 10 * MIB, m(100 * MIB, 0)), 100 * MIB);
+        // A full evict with no floor pins at 1 byte, never 0 (= uncapped).
+        assert_eq!(desired_cap(50 * MIB, 50 * MIB, m(0, 0)), 1);
+        assert_eq!(desired_cap(50 * MIB, 999 * MIB, m(0, 0)), 1, "over-evict clamps, not wraps");
     }
 
     #[test]
