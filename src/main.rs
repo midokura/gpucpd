@@ -14,11 +14,21 @@ use gpucpd::sched::gcgroup::{self, Compute, Controller};
 use gpucpd::swap::{DevGmemctl, FakeGmem, GmemControl};
 use gpucpd::types::GroupId;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 const MIB: u64 = 1 << 20;
+
+/// Set by SIGTERM/SIGINT so the control loop can re-attach detached tenants and
+/// exit cleanly instead of freezing them off the runlist.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
+    // Async-signal-safe: a single atomic store, no allocation or I/O.
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -95,10 +105,30 @@ fn main() {
         Err(e) => eprintln!("  groups:   list_groups failed at start: {e}"),
     }
 
+    // Crash recovery: a prior instance (e.g. systemd Restart=on-failure) may have
+    // died holding a tenant detached; re-attach everything the driver reports before
+    // planning, and re-attach on shutdown, so a daemon restart never freezes a tenant.
+    if !shadow {
+        enforcer.startup_reattach(compute.as_mut());
+    }
+    // SAFETY: on_shutdown_signal is async-signal-safe (a single atomic store).
+    unsafe {
+        let handler = on_shutdown_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+
     let mut n = 0u64;
     loop {
         tick(&mut ctrl, &registry, gmem.as_mut(), compute.as_mut(), &mut enforcer, period_us, shadow);
         n += 1;
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            eprintln!("gpucpd: shutdown signal received; re-attaching detached tenants and exiting");
+            if !shadow {
+                enforcer.shutdown_attach_all(compute.as_mut());
+            }
+            break;
+        }
         if let Some(max) = max_ticks {
             if n >= max {
                 break;

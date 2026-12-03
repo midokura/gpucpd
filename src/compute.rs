@@ -213,6 +213,11 @@ impl CreditPlanner {
         }
     }
 
+    /// Pids the planner currently holds detached (for crash-recovery re-attach).
+    pub fn detached_pids(&self) -> Vec<u32> {
+        self.st.iter().filter(|(_, s)| s.detached).map(|(p, _)| *p).collect()
+    }
+
     /// Advance every tenant's account by one period and return the commands that
     /// follow. `period_us` is the wall-clock length of the tick.
     pub fn plan(&mut self, clients: &[EnforceClient], period_us: f64) -> Vec<EnforceCmd> {
@@ -367,6 +372,55 @@ impl ComputeEnforcer {
             mem_detached: HashSet::new(),
             ticks: 0,
         }
+    }
+
+    /// Crash recovery, called once at startup before the first tick: the credit
+    /// scheduler assumes the driver starts with every group attached ("only a detach
+    /// emits"), but a prior instance that died (or was restarted by systemd) while
+    /// holding a tenant detached left it off the runlist, frozen, with nobody to
+    /// re-attach it. So attach every pid the driver currently reports — idempotent
+    /// for already-attached ones — clearing any stuck detach before planning begins.
+    pub fn startup_reattach(&mut self, ctl: &mut dyn ComputeControl) {
+        let pids: Vec<u32> = match ctl.poll_active() {
+            Ok(poll) => poll.keys().copied().collect(),
+            Err(e) => {
+                eprintln!("gpucpd: compute startup poll failed (no crash-recovery re-attach): {e}");
+                return;
+            }
+        };
+        let mut n = 0;
+        for pid in pids {
+            if ctl.attach(pid).is_ok() {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            eprintln!("gpucpd: compute re-attached {n} pid(s) at startup (crash recovery)");
+        }
+    }
+
+    /// The pids this daemon is currently holding detached, for either reason.
+    pub fn detached_pids(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.mem_detached.iter().copied().collect();
+        v.extend(self.planner.detached_pids());
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Graceful shutdown: re-attach every tenant we hold detached, so stopping the
+    /// daemon never leaves a tenant frozen off the runlist. Called on SIGTERM/SIGINT.
+    pub fn shutdown_attach_all(&mut self, ctl: &mut dyn ComputeControl) {
+        let pids = self.detached_pids();
+        for pid in &pids {
+            if let Err(e) = ctl.attach(*pid) {
+                eprintln!("gpucpd: compute shutdown attach(pid={pid}) failed: {e}");
+            }
+        }
+        if !pids.is_empty() {
+            eprintln!("gpucpd: compute re-attached {} pid(s) on shutdown", pids.len());
+        }
+        self.mem_detached.clear();
     }
 
     /// One compute period. `active` are the memory-active tenants (fair-shared);
@@ -566,5 +620,42 @@ mod tests {
         e.enforce(&[ComputeClient { pid: 7, weight: 100, group: 7 }], &[7], PERIOD, &mut ctl);
         assert!(ctl.cmds.contains(&EnforceCmd::Detach { pid: 7 }));
         assert!(!has_ts(&ctl.cmds, 7), "a memory-preempted pid gets no timeslice");
+    }
+
+    #[test]
+    fn startup_reattach_attaches_every_reported_pid() {
+        // A fresh daemon (post-crash/restart) attaches every pid the driver reports,
+        // clearing any tenant a dead instance left stuck detached.
+        let mut e = ComputeEnforcer::new();
+        let mut ctl = FakeCompute::default();
+        ctl.poll.insert(100, TenantState { active: true, tsgs: 1 });
+        ctl.poll.insert(200, TenantState { active: false, tsgs: 1 });
+        e.startup_reattach(&mut ctl);
+        assert!(ctl.cmds.contains(&EnforceCmd::Attach { pid: 100 }));
+        assert!(ctl.cmds.contains(&EnforceCmd::Attach { pid: 200 }));
+    }
+
+    #[test]
+    fn shutdown_reattaches_everything_detached() {
+        let mut e = ComputeEnforcer::new();
+        let mut ctl = FakeCompute::default();
+        // Detach pid 7 for memory, and drive a credit detach of the packed pid 2.
+        e.enforce(&[], &[7], PERIOD, &mut ctl);
+        ctl.poll.insert(1, TenantState { active: true, tsgs: 1 });
+        ctl.poll.insert(2, TenantState { active: true, tsgs: 20 });
+        for _ in 0..50 {
+            e.enforce(
+                &[ComputeClient { pid: 1, weight: 300, group: 1 }, ComputeClient { pid: 2, weight: 1, group: 2 }],
+                &[7],
+                PERIOD,
+                &mut ctl,
+            );
+        }
+        assert!(e.detached_pids().contains(&7), "mem-preempted pid is detached");
+        assert!(e.detached_pids().contains(&2), "credit-overdrawn pid is detached");
+        ctl.cmds.clear();
+        e.shutdown_attach_all(&mut ctl);
+        assert!(ctl.cmds.contains(&EnforceCmd::Attach { pid: 7 }));
+        assert!(ctl.cmds.contains(&EnforceCmd::Attach { pid: 2 }));
     }
 }
