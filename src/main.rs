@@ -12,6 +12,7 @@ use gpucpd::ipc::Server;
 use gpucpd::registry::Registry;
 use gpucpd::sched::gcgroup::{self, Compute, Controller};
 use gpucpd::swap::{DevGmemctl, FakeGmem, GmemControl};
+use gpucpd::types::GroupId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -67,6 +68,14 @@ fn main() {
     };
     let mut compute: Box<dyn ComputeControl> = Box::new(NullCompute);
 
+    // Reconcile against the kernel at start: which gmem groups already exist? (Path 2
+    // — the kernel is the source of truth for the live group set. Also exercises the
+    // list_groups ioctl so a stats-source misconfiguration surfaces immediately.)
+    match gmem.list_groups() {
+        Ok(k) => eprintln!("  groups:   kernel reports {} at start {k:?}", k.len()),
+        Err(e) => eprintln!("  groups:   list_groups failed at start: {e}"),
+    }
+
     let mut n = 0u64;
     loop {
         tick(&mut ctrl, &registry, gmem.as_mut(), compute.as_mut(), shadow);
@@ -90,12 +99,35 @@ fn tick(
 ) {
     let groups = registry.lock().unwrap().groups();
 
-    // In Path 2 the daemon reads all groups' counters directly from the kernel.
-    let mut stats = HashMap::new();
+    // Path 2: the kernel is the source of truth for which gmem groups exist. Read
+    // counters for every live kernel group plus every registered tenant (the two can
+    // briefly differ — a tenant may Hello just before it enrolls in-kernel, or linger
+    // in-kernel a tick after Goodbye).
+    let kernel = gmem.list_groups().unwrap_or_default();
+    let mut ids: Vec<GroupId> = kernel.clone();
     for g in &groups {
-        if let Ok(s) = gmem.read_group(g.id) {
-            stats.insert(g.id, s);
+        if !ids.contains(&g.id) {
+            ids.push(g.id);
         }
+    }
+    let mut stats = HashMap::new();
+    for id in ids {
+        if let Ok(s) = gmem.read_group(id) {
+            stats.insert(id, s);
+        }
+    }
+
+    if shadow {
+        let unregistered: Vec<GroupId> = kernel
+            .iter()
+            .copied()
+            .filter(|id| !groups.iter().any(|g| g.id == *id))
+            .collect();
+        eprintln!(
+            "[shadow] kernel groups: {} {kernel:?}; registered: {}; unregistered: {unregistered:?}",
+            kernel.len(),
+            groups.len()
+        );
     }
 
     let directives = ctrl.plan(&groups, &stats);
