@@ -1,5 +1,12 @@
 # P1 kernel patch — `/dev/nvidia-uvm-gmemctl` control device
 
+> **Status:** IMPLEMENTED on `pvnis/open-gpu-kernel-modules` branch
+> `feat/gmem-gmemctl-device` (canonical). Built clean on fury (0 errors/warnings).
+> Folded in review fixes: READ is lookup-only (`NV_ERR_OBJECT_NOT_FOUND`, no registry
+> growth), LIST clamps its allocation to 64Ki ids, and `_Static_assert` pins the
+> 72/80/48 param sizes. The code blocks below are the original design; the branch is
+> the source of truth.
+
 Implements the node-level gmem control (ADR-0001 P1, `P1-gmem-control-abi.md`) as a
 **separate char device** in `nvidia-uvm`, reusing the existing gmem group registry
 (`g_gmem_groups` / `gmem_group_lookup` / `gmem_read_nonneg` in `uvm_va_space.c`). It
