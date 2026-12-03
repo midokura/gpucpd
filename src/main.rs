@@ -7,7 +7,7 @@
 //! (direct kernel reads / the Go broker's reports in shadow) land next; today the
 //! stat source is `FakeGmem`.
 
-use gpucpd::compute::{ComputeControl, NullCompute};
+use gpucpd::compute::{ComputeClient, ComputeControl, ComputeEnforcer, NullCompute, ProcGpusched};
 use gpucpd::ipc::Server;
 use gpucpd::registry::Registry;
 use gpucpd::sched::gcgroup::{self, Compute, Controller};
@@ -72,7 +72,20 @@ fn main() {
             Box::new(FakeGmem::new())
         }
     };
-    let mut compute: Box<dyn ComputeControl> = Box::new(NullCompute);
+    // Compute enact: drive /proc/driver/nvidia/gpusched when --gpusched=<path> is
+    // given (fury passes the real control file), else NullCompute (no compute enact).
+    let mut compute: Box<dyn ComputeControl> = match arg_str(&args, "--gpusched=") {
+        Some(path) => {
+            eprintln!("  compute:  {path} (ProcGpusched)");
+            Box::new(ProcGpusched::new(&path))
+        }
+        None => {
+            eprintln!("  compute:  NullCompute (no --gpusched; compute not enacted)");
+            Box::new(NullCompute)
+        }
+    };
+    let mut enforcer = ComputeEnforcer::new();
+    let period_us = interval.as_micros() as f64;
 
     // Reconcile against the kernel at start: which gmem groups already exist? (Path 2
     // — the kernel is the source of truth for the live group set. Also exercises the
@@ -84,7 +97,7 @@ fn main() {
 
     let mut n = 0u64;
     loop {
-        tick(&mut ctrl, &registry, gmem.as_mut(), compute.as_mut(), shadow);
+        tick(&mut ctrl, &registry, gmem.as_mut(), compute.as_mut(), &mut enforcer, period_us, shadow);
         n += 1;
         if let Some(max) = max_ticks {
             if n >= max {
@@ -96,11 +109,14 @@ fn main() {
 }
 
 /// One control period over the live registry.
+#[allow(clippy::too_many_arguments)]
 fn tick(
     ctrl: &mut Controller,
     registry: &Arc<Mutex<Registry>>,
     gmem: &mut dyn GmemControl,
     compute: &mut dyn ComputeControl,
+    enforcer: &mut ComputeEnforcer,
+    period_us: f64,
     shadow: bool,
 ) {
     let groups = registry.lock().unwrap().groups();
@@ -162,15 +178,32 @@ fn tick(
             eprintln!("gpucpd: set_group_limit(group={} cap={} floor={}) failed: {e}", d.group, cap, managed.floor);
         }
 
-        // Compute: the memory-coupling detach/attach (preempt a swapped-out tenant to
-        // stop the GPU stall). Credit-based compute fair-share lands in the compute
-        // module (keyed on the Sentry host pid); NullCompute is a no-op until then.
-        let tsgs = registry.lock().unwrap().tsgs(d.group);
-        let _ = match d.compute {
-            Compute::Detached => compute.detach(d.group, &tsgs),
-            Compute::Active => compute.attach(d.group, &tsgs),
-        };
     }
+
+    if shadow {
+        return; // plan + log only; never touch the device
+    }
+
+    // Compute: fair-share the GPU among the memory-active tenants (credit, keyed on
+    // the Sentry host pid), and detach the memory-preempted ones (swapped out below
+    // floor). A tenant with no sentry_pid yet (Hello not seen) is skipped — we have
+    // no key to enforce it. Both come from the same joint plan the memory SET used.
+    let mut active: Vec<ComputeClient> = Vec::new();
+    let mut preempted: Vec<u32> = Vec::new();
+    {
+        let reg = registry.lock().unwrap();
+        for d in &directives {
+            let pid = reg.get(d.group).map(|e| e.sentry_pid).unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            match d.compute {
+                Compute::Active => active.push(ComputeClient { pid, weight: d.weight, group: d.group }),
+                Compute::Detached => preempted.push(pid),
+            }
+        }
+    }
+    enforcer.enforce(&active, &preempted, period_us, compute);
 }
 
 fn default_socket() -> String {
@@ -219,7 +252,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, false);
         assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)), "re-asserts the pod quota");
     }
 
@@ -232,7 +265,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, false);
         let (cap, _floor) = fake.applied_limit(1).expect("a cap was written");
         assert!(cap > 0 && cap <= (50 << 20), "squeezed within quota, never uncapped: {cap}");
     }
@@ -244,7 +277,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, true); // shadow
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, true); // shadow
         assert_eq!(fake.applied_limit(1), None, "shadow mode must not touch the device");
     }
 }
