@@ -367,8 +367,14 @@ pub struct ComputeEnforcer {
 
 impl ComputeEnforcer {
     pub fn new() -> Self {
+        Self::with_params(CreditParams::default())
+    }
+
+    /// Build with explicit credit tunables (the daemon's --credit-* flags), for
+    /// sweeping the quantum / detach-debt / cap-periods against hardware.
+    pub fn with_params(params: CreditParams) -> Self {
         ComputeEnforcer {
-            planner: CreditPlanner::new(CreditParams::default()),
+            planner: CreditPlanner::new(params),
             mem_detached: HashSet::new(),
             ticks: 0,
         }
@@ -578,6 +584,57 @@ mod tests {
         // detach dead band — the same "blunted, not perfect" compression seen on GPUs.
         let ratio = a_run as f64 / b_run as f64;
         assert!((1.2..=4.0).contains(&ratio), "runlist-only 3:1 duty ratio = {ratio:.2}");
+    }
+
+    /// Runlist-only running-time ratio for a 2-tenant, equal-TSG, both-active
+    /// contention at a given weight pair and credit params, over `n` ticks.
+    fn duty_ratio(params: CreditParams, w_a: u64, w_b: u64, n: u32) -> f64 {
+        let mut p = CreditPlanner::new(params);
+        let cs = [client(1, w_a, false, 1), client(2, w_b, false, 1)];
+        let (mut a_det, mut b_det, mut a_run, mut b_run) = (false, false, 0u32, 0u32);
+        for _ in 0..n {
+            for c in p.plan(&cs, PERIOD) {
+                match c {
+                    EnforceCmd::Detach { pid: 1 } => a_det = true,
+                    EnforceCmd::Attach { pid: 1 } => a_det = false,
+                    EnforceCmd::Detach { pid: 2 } => b_det = true,
+                    EnforceCmd::Attach { pid: 2 } => b_det = false,
+                    _ => {}
+                }
+            }
+            if !a_det {
+                a_run += 1;
+            }
+            if !b_det {
+                b_run += 1;
+            }
+        }
+        a_run as f64 / b_run.max(1) as f64
+    }
+
+    #[test]
+    fn credit_sweep_prints_model_curve() {
+        // The model-side curve for gvisor-fury to grid against the T400's spin pair.
+        // Run with `cargo test credit_sweep -- --nocapture` to see the table. Weight
+        // drives the target ratio; the detach dead band blunts it.
+        eprintln!("--- credit runlist-only running ratio (period {PERIOD} us) ---");
+        eprintln!("weight  debt_us  quantum_us  cap_periods  ->  measured_ratio (target)");
+        let base = CreditParams::default();
+        for &(wa, wb) in &[(1u64, 1u64), (2, 1), (3, 1), (5, 1)] {
+            for &debt in &[1000.0_f64, 4000.0, 16000.0] {
+                for &quantum in &[2000u64, 4000, 8000] {
+                    let params = CreditParams { detach_debt_us: debt, quantum_us: quantum, ..base };
+                    let r = duty_ratio(params, wa, wb, 2000);
+                    eprintln!(
+                        "{wa}:{wb}  {debt:>7}  {quantum:>8}  {:>6}  ->  {r:.3}  ({})",
+                        params.cap_periods, wa as f64 / wb as f64
+                    );
+                }
+            }
+        }
+        // Sanity: equal weights never favour one; a 3:1 target always exceeds 1:1.
+        assert!((0.8..=1.25).contains(&duty_ratio(base, 1, 1, 2000)), "1:1 is fair");
+        assert!(duty_ratio(base, 3, 1, 2000) > duty_ratio(base, 1, 1, 2000), "3:1 beats 1:1");
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! (direct kernel reads / the Go broker's reports in shadow) land next; today the
 //! stat source is `FakeGmem`.
 
-use gpucpd::compute::{ComputeClient, ComputeControl, ComputeEnforcer, NullCompute, ProcGpusched};
+use gpucpd::compute::{
+    ComputeClient, ComputeControl, ComputeEnforcer, CreditParams, NullCompute, ProcGpusched,
+};
 use gpucpd::ipc::Server;
 use gpucpd::registry::Registry;
 use gpucpd::sched::gcgroup::{self, Compute, Controller};
@@ -97,7 +99,19 @@ fn main() {
             Box::new(NullCompute)
         }
     };
-    let mut enforcer = ComputeEnforcer::new();
+    // Credit tunables (sweepable against hardware). Defaults match Go's 100 ms-period
+    // scheduler: 4 ms quantum, 4 ms detach debt, 2 periods of banked credit.
+    let defaults = CreditParams::default();
+    let credit = CreditParams {
+        quantum_us: arg_u64(&args, "--credit-quantum-us=").unwrap_or(defaults.quantum_us),
+        detach_debt_us: arg_f64(&args, "--credit-detach-debt-us=").unwrap_or(defaults.detach_debt_us),
+        cap_periods: arg_f64(&args, "--credit-cap-periods=").unwrap_or(defaults.cap_periods),
+    };
+    eprintln!(
+        "  credit:   quantum={}us detach_debt={}us cap_periods={}",
+        credit.quantum_us, credit.detach_debt_us, credit.cap_periods
+    );
+    let mut enforcer = ComputeEnforcer::with_params(credit);
     let period_us = interval.as_micros() as f64;
 
     // Reconcile against the kernel at start: which gmem groups already exist? (Path 2
@@ -284,6 +298,10 @@ fn arg_str(args: &[String], prefix: &str) -> Option<String> {
 }
 
 fn arg_u64(args: &[String], prefix: &str) -> Option<u64> {
+    args.iter().find_map(|a| a.strip_prefix(prefix).and_then(|s| s.parse().ok()))
+}
+
+fn arg_f64(args: &[String], prefix: &str) -> Option<f64> {
     args.iter().find_map(|a| a.strip_prefix(prefix).and_then(|s| s.parse().ok()))
 }
 
