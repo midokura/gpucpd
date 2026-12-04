@@ -10,6 +10,7 @@
 use gpucpd::compute::{
     ComputeClient, ComputeControl, ComputeEnforcer, CreditParams, NullCompute, ProcGpusched,
 };
+use gpucpd::cpuweight::CpuDeprioritizer;
 use gpucpd::ipc::Server;
 use gpucpd::mux::{MuxConfig, MuxStatus, TimeMultiplexer};
 use gpucpd::registry::Registry;
@@ -155,6 +156,23 @@ fn main() {
     // when a real compute source is driving it.
     let track_idle = arg_str(&args, "--gpusched=").is_some();
 
+    // Optional CPU deprioritization of mux-parked tenants. Off by default; it only ever
+    // acts while the mux is engaged and a tenant is parked, so it is harmless without
+    // --mux, but startup recovery still runs so a prior crash can't strand a pod.
+    let mut cpu_deprio = if args.iter().any(|a| a == "--mux-cpu-deprioritize") {
+        eprintln!("  cpu-depri: ENABLED (parked tenants' cgroup cpu.weight -> 1, restored on un-park)");
+        if multiplexer.is_none() {
+            eprintln!("  cpu-depri: note: no --mux, so nothing is ever parked; recovery only");
+        }
+        let mut d = CpuDeprioritizer::new();
+        if !shadow {
+            d.startup_recover();
+        }
+        Some(d)
+    } else {
+        None
+    };
+
     // Reconcile against the kernel at start: which gmem groups already exist? (Path 2
     // — the kernel is the source of truth for the live group set. Also exercises the
     // list_groups ioctl so a stats-source misconfiguration surfaces immediately.)
@@ -185,6 +203,7 @@ fn main() {
             compute.as_mut(),
             &mut enforcer,
             multiplexer.as_mut(),
+            cpu_deprio.as_mut(),
             track_idle,
             period_us,
             shadow,
@@ -213,6 +232,9 @@ fn main() {
             eprintln!("gpucpd: shutdown signal received; re-attaching detached tenants and exiting");
             if !shadow {
                 enforcer.shutdown_attach_all(compute.as_mut());
+                if let Some(d) = cpu_deprio.as_mut() {
+                    d.restore_all(); // never leave a pod deprioritized across a clean exit
+                }
             }
             break;
         }
@@ -235,6 +257,7 @@ fn tick(
     compute: &mut dyn ComputeControl,
     enforcer: &mut ComputeEnforcer,
     mux: Option<&mut TimeMultiplexer>,
+    cpu_deprio: Option<&mut CpuDeprioritizer>,
     track_idle: bool,
     period_us: f64,
     shadow: bool,
@@ -391,6 +414,27 @@ fn tick(
         }
     }
     enforcer.enforce(&active, &preempted, period_us, compute);
+
+    // CPU deprioritization: a tenant the mux has parked (detached + squeezed while the
+    // policy is engaged) spins a core in CUDA sync on its detached context. Deprioritize
+    // exactly the set parked this tick; `reconcile` restores anything no longer parked,
+    // so mux disengage (empty set), rotation, and Goodbye (group gone) all flow through
+    // here without a special case. Only acts in the non-shadow path.
+    if let Some(dep) = cpu_deprio {
+        let mut parked_now: HashMap<GroupId, u32> = HashMap::new();
+        if matches!(mux_status, Some(MuxStatus::Engaged { .. })) {
+            let reg = registry.lock().unwrap();
+            for d in &directives {
+                if d.compute == Compute::Detached {
+                    let pid = reg.get(d.group).map(|e| e.sentry_pid).unwrap_or(0);
+                    if pid != 0 {
+                        parked_now.insert(d.group, pid);
+                    }
+                }
+            }
+        }
+        dep.reconcile(&parked_now);
+    }
     mux_status
 }
 
@@ -502,7 +546,7 @@ mod tests {
             let evicted = (i + 1) * 100 * MIB;
             fake.set_stats(1, GroupStats { resident: 2 * 1024 * MIB, evicted, swapped: 500 * MIB });
             fake.set_stats(2, GroupStats { resident: 2 * 1024 * MIB, evicted, swapped: 500 * MIB });
-            last = tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, Some(&mut mux), false, 100_000.0, false);
+            last = tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, Some(&mut mux), None, false, 100_000.0, false);
         }
         let active = match last {
             Some(MuxStatus::Engaged { active, parked, .. }) => {
@@ -525,7 +569,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, None, false, 1_000_000.0, false);
         assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)), "re-asserts the pod quota");
     }
 
@@ -538,7 +582,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, None, false, 1_000_000.0, false);
         let (cap, _floor) = fake.applied_limit(1).expect("a cap was written");
         assert!(cap > 0 && cap <= (50 << 20), "squeezed within quota, never uncapped: {cap}");
     }
@@ -553,12 +597,12 @@ mod tests {
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
         let mut enf = ComputeEnforcer::new();
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, None, false, 1_000_000.0, false);
         assert!(fake.sets.is_empty(), "no SET before the Sentry enrolls");
 
         // It enrolls: now capped every tick.
         fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, None, false, 1_000_000.0, false);
         assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)));
 
         // Its last process exits (pod Completed, not yet deleted, still registered):
@@ -566,7 +610,7 @@ mod tests {
         fake.unenroll(1);
         let before = fake.sets.len();
         for _ in 0..3 {
-            tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, false, 1_000_000.0, false);
+            tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, None, false, 1_000_000.0, false);
         }
         assert_eq!(fake.sets.len(), before, "a freed group is not re-created");
         assert!(fake.list_groups().unwrap().is_empty());
@@ -584,7 +628,7 @@ mod tests {
         fake.set_stats(3, GroupStats { resident: 5 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, None, false, 1_000_000.0, false);
         assert!(!fake.forgets.contains(&1), "a registered tenant's group is never forgotten");
         assert_eq!(fake.list_groups().unwrap(), vec![1, 3], "the leftover is freed, the live one kept");
     }
@@ -599,10 +643,10 @@ mod tests {
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
         let mut enf = ComputeEnforcer::new();
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, None, false, 1_000_000.0, false);
         assert_eq!(fake.list_groups().unwrap(), vec![1], "kept while registered");
         reg.lock().unwrap().remove(1); // Goodbye
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, false, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, None, false, 1_000_000.0, false);
         assert!(fake.list_groups().unwrap().is_empty(), "freed after Goodbye");
     }
 
@@ -615,7 +659,7 @@ mod tests {
         let mut compute = NullCompute;
         fake.set_group_limit(2, 64 << 20, 0).unwrap(); // an unowned leftover
         fake.sets.clear();
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, false, 1_000_000.0, true); // shadow
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, None, false, 1_000_000.0, true); // shadow
         assert!(fake.sets.is_empty(), "shadow mode must not touch the device");
         assert!(fake.forgets.is_empty(), "shadow mode must not forget groups");
     }

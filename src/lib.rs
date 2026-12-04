@@ -13,6 +13,7 @@
 //! (real IPC, shadow-mode cutover) land.
 
 pub mod compute;
+pub mod cpuweight;
 pub mod ipc;
 pub mod mux;
 pub mod proto;
