@@ -14,6 +14,7 @@
 
 pub mod compute;
 pub mod ipc;
+pub mod mux;
 pub mod proto;
 pub mod registry;
 pub mod sched;

@@ -11,6 +11,7 @@ use gpucpd::compute::{
     ComputeClient, ComputeControl, ComputeEnforcer, CreditParams, NullCompute, ProcGpusched,
 };
 use gpucpd::ipc::Server;
+use gpucpd::mux::{MuxConfig, MuxStatus, TimeMultiplexer};
 use gpucpd::registry::Registry;
 use gpucpd::sched::gcgroup::{self, Compute, Controller};
 use gpucpd::swap::{DevGmemctl, FakeGmem, Forget, GmemControl};
@@ -114,6 +115,37 @@ fn main() {
     let mut enforcer = ComputeEnforcer::with_params(credit);
     let period_us = interval.as_micros() as f64;
 
+    // Over-budget time-multiplex (opt-in via --mux). Off by default: this is a new
+    // tenant-facing policy that parks all but one of the lowest-tier tenants in turn
+    // when they are genuinely over device memory (squeezing them all just thrashes).
+    // The host-park budget defaults to half of MemAvailable at startup, because
+    // evicted GPU pages are driver alloc_pages charged to no pod cgroup.
+    let mut multiplexer = if args.iter().any(|a| a == "--mux") {
+        let d = MuxConfig::default();
+        let host_park_budget = arg_u64(&args, "--host-park-budget-mib=")
+            .map(|m| m * MIB)
+            .unwrap_or_else(|| mem_available_bytes().map(|b| b / 2).unwrap_or(d.host_park_budget));
+        let cfg = MuxConfig {
+            overhead_target: arg_f64(&args, "--mux-overhead=").unwrap_or(d.overhead_target),
+            max_stall_us: arg_u64(&args, "--mux-max-stall-ms=").map(|ms| ms * 1000).unwrap_or(d.max_stall_us),
+            host_park_budget,
+            seed_bandwidth_bps: arg_u64(&args, "--mux-seed-bandwidth-mibps=")
+                .map(|m| m * MIB)
+                .unwrap_or(d.seed_bandwidth_bps),
+        };
+        eprintln!(
+            "  mux:      ENABLED overhead={} max_stall={}ms host_park_budget={}MiB",
+            cfg.overhead_target,
+            cfg.max_stall_us / 1000,
+            cfg.host_park_budget / MIB
+        );
+        Some(TimeMultiplexer::new(cfg))
+    } else {
+        eprintln!("  mux:      disabled (no --mux)");
+        None
+    };
+    let mut prev_mux_key: (u8, GroupId) = (0, 0); // NotEngaged, for transition-only logging
+
     // Reconcile against the kernel at start: which gmem groups already exist? (Path 2
     // — the kernel is the source of truth for the live group set. Also exercises the
     // list_groups ioctl so a stats-source misconfiguration surfaces immediately.)
@@ -137,7 +169,34 @@ fn main() {
 
     let mut n = 0u64;
     loop {
-        tick(&mut ctrl, &registry, gmem.as_mut(), compute.as_mut(), &mut enforcer, period_us, shadow);
+        let mux_status = tick(
+            &mut ctrl,
+            &registry,
+            gmem.as_mut(),
+            compute.as_mut(),
+            &mut enforcer,
+            multiplexer.as_mut(),
+            physical,
+            period_us,
+            shadow,
+        );
+        if let Some(now) = mux_status {
+            if prev_mux_key != mux_key(&now) {
+                match now {
+                    MuxStatus::Engaged { active, parked, slice_us } => eprintln!(
+                        "gpucpd: time-multiplex active={active:#x} ({parked} parked, slice {}ms)",
+                        slice_us / 1000
+                    ),
+                    MuxStatus::FellBack => {
+                        eprintln!("gpucpd: time-multiplex over budget but unaffordable; squeezing all")
+                    }
+                    MuxStatus::NotEngaged => {
+                        eprintln!("gpucpd: time-multiplex disengaged (within budget)")
+                    }
+                }
+                prev_mux_key = mux_key(&now);
+            }
+        }
         n += 1;
         if SHUTDOWN.load(Ordering::SeqCst) {
             eprintln!("gpucpd: shutdown signal received; re-attaching detached tenants and exiting");
@@ -155,7 +214,8 @@ fn main() {
     }
 }
 
-/// One control period over the live registry.
+/// One control period over the live registry. Returns the time-multiplex status
+/// when the policy is enabled (`Some`), so the caller can log state transitions.
 #[allow(clippy::too_many_arguments)]
 fn tick(
     ctrl: &mut Controller,
@@ -163,9 +223,11 @@ fn tick(
     gmem: &mut dyn GmemControl,
     compute: &mut dyn ComputeControl,
     enforcer: &mut ComputeEnforcer,
+    mux: Option<&mut TimeMultiplexer>,
+    usable: u64,
     period_us: f64,
     shadow: bool,
-) {
+) -> Option<MuxStatus> {
     let groups = registry.lock().unwrap().groups();
 
     // Path 2: the kernel is the source of truth for which gmem groups exist. Read
@@ -202,7 +264,15 @@ fn tick(
         );
     }
 
-    let directives = ctrl.plan(&groups, &stats);
+    let mut directives = ctrl.plan(&groups, &stats);
+
+    // Over-budget time-multiplex: when the lowest-tier tenants' working sets exceed
+    // usable device memory, rewrite their directives to park all but one in turn,
+    // rather than squeezing them all into mutual thrash. Runs before enact so the
+    // overridden caps + detaches drive the SET and compute paths below; in shadow it
+    // only reshapes the logged plan.
+    let mux_status = mux.map(|m| m.plan(usable, &groups, &stats, period_us, &mut directives));
+
     for d in &directives {
         if shadow {
             eprintln!(
@@ -242,7 +312,7 @@ fn tick(
     }
 
     if shadow {
-        return; // plan + log only; never touch the device
+        return mux_status; // plan + log only; never touch the device
     }
 
     // Free kernel groups no registered tenant owns. The kernel frees a group with
@@ -284,6 +354,30 @@ fn tick(
         }
     }
     enforcer.enforce(&active, &preempted, period_us, compute);
+    mux_status
+}
+
+/// A coarse key for MuxStatus so we log only on real transitions (engage, rotate to
+/// a new active tenant, fall back, disengage) rather than every 100 ms tick.
+fn mux_key(s: &MuxStatus) -> (u8, GroupId) {
+    match s {
+        MuxStatus::NotEngaged => (0, 0),
+        MuxStatus::FellBack => (1, 0),
+        MuxStatus::Engaged { active, .. } => (2, *active),
+    }
+}
+
+/// MemAvailable from /proc/meminfo, in bytes — the ceiling the host-park budget is
+/// derived from, since evicted GPU pages land in host RAM uncharged to any cgroup.
+fn mem_available_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
 }
 
 fn default_socket() -> String {
@@ -327,6 +421,61 @@ mod tests {
         reg
     }
 
+    fn reg_pair(managed: MemSpec) -> Arc<Mutex<Registry>> {
+        let reg = reg_with(1, managed);
+        reg.lock().unwrap().upsert(GroupEntry {
+            group: 2,
+            container_id: "c2".into(),
+            gpu_uuids: vec![],
+            tsg_ids: vec![],
+            tier: 1,
+            weight: 100,
+            managed,
+            pinned_cap: 0,
+            sentry_pid: 0,
+        });
+        reg
+    }
+
+    #[test]
+    fn mux_parks_all_but_one_lowest_tier_tenant_over_budget() {
+        // Two equal-tier tenants both thrashing; combined working set 5 GiB > 3 GiB
+        // usable. With --mux, one is held at full quota and the other squeezed to its
+        // floor (parked), instead of both squeezed into mutual thrash.
+        let cap = 3 * 1024 * MIB;
+        let floor = 128 * MIB;
+        let reg = reg_pair(MemSpec { cap, floor });
+        let mut fake = FakeGmem::new();
+        fake.set_stats(1, GroupStats { resident: 2 * 1024 * MIB, evicted: 0, swapped: 500 * MIB });
+        fake.set_stats(2, GroupStats { resident: 2 * 1024 * MIB, evicted: 0, swapped: 500 * MIB });
+        let mut ctrl = Controller::new(10_000 * MIB);
+        let mut compute = NullCompute;
+        let mut enf = ComputeEnforcer::new();
+        let cfg = MuxConfig {
+            overhead_target: 0.10,
+            max_stall_us: 60_000_000,
+            host_park_budget: 100 * 1024 * MIB,
+            seed_bandwidth_bps: 10 * 1024 * MIB, // ~10 GiB/s -> short, feasible slice
+        };
+        let mut mux = TimeMultiplexer::new(cfg);
+        let usable = 3 * 1024 * MIB;
+
+        let mut last = None;
+        for _ in 0..8 {
+            last = tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, Some(&mut mux), usable, 100_000.0, false);
+        }
+        let active = match last {
+            Some(MuxStatus::Engaged { active, parked, .. }) => {
+                assert_eq!(parked, 1, "one of the two is parked");
+                active
+            }
+            other => panic!("expected Engaged after warmup, got {other:?}"),
+        };
+        let parked = if active == 1 { 2 } else { 1 };
+        assert_eq!(fake.applied_limit(active).unwrap().0, cap, "active tenant holds full quota");
+        assert_eq!(fake.applied_limit(parked).unwrap().0, floor, "parked tenant squeezed to floor");
+    }
+
     #[test]
     fn enact_reasserts_pod_cap_when_not_squeezing() {
         // Well under any pressure => no evict => the absolute cap written is the
@@ -336,7 +485,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, 10_000 << 20, 1_000_000.0, false);
         assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)), "re-asserts the pod quota");
     }
 
@@ -349,7 +498,7 @@ mod tests {
         fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, 10_000 << 20, 1_000_000.0, false);
         let (cap, _floor) = fake.applied_limit(1).expect("a cap was written");
         assert!(cap > 0 && cap <= (50 << 20), "squeezed within quota, never uncapped: {cap}");
     }
@@ -364,12 +513,12 @@ mod tests {
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
         let mut enf = ComputeEnforcer::new();
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, 10_000 << 20, 1_000_000.0, false);
         assert!(fake.sets.is_empty(), "no SET before the Sentry enrolls");
 
         // It enrolls: now capped every tick.
         fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, 10_000 << 20, 1_000_000.0, false);
         assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)));
 
         // Its last process exits (pod Completed, not yet deleted, still registered):
@@ -377,7 +526,7 @@ mod tests {
         fake.unenroll(1);
         let before = fake.sets.len();
         for _ in 0..3 {
-            tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+            tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, 10_000 << 20, 1_000_000.0, false);
         }
         assert_eq!(fake.sets.len(), before, "a freed group is not re-created");
         assert!(fake.list_groups().unwrap().is_empty());
@@ -395,7 +544,7 @@ mod tests {
         fake.set_stats(3, GroupStats { resident: 5 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, 10_000 << 20, 1_000_000.0, false);
         assert!(!fake.forgets.contains(&1), "a registered tenant's group is never forgotten");
         assert_eq!(fake.list_groups().unwrap(), vec![1, 3], "the leftover is freed, the live one kept");
     }
@@ -410,10 +559,10 @@ mod tests {
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
         let mut enf = ComputeEnforcer::new();
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, 10_000 << 20, 1_000_000.0, false);
         assert_eq!(fake.list_groups().unwrap(), vec![1], "kept while registered");
         reg.lock().unwrap().remove(1); // Goodbye
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, None, 10_000 << 20, 1_000_000.0, false);
         assert!(fake.list_groups().unwrap().is_empty(), "freed after Goodbye");
     }
 
@@ -426,7 +575,7 @@ mod tests {
         let mut compute = NullCompute;
         fake.set_group_limit(2, 64 << 20, 0).unwrap(); // an unowned leftover
         fake.sets.clear();
-        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, true); // shadow
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), None, 10_000 << 20, 1_000_000.0, true); // shadow
         assert!(fake.sets.is_empty(), "shadow mode must not touch the device");
         assert!(fake.forgets.is_empty(), "shadow mode must not forget groups");
     }
