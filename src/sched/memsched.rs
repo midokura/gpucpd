@@ -1,13 +1,14 @@
 //! Device-memory eviction planner — faithful Rust port of `pkg/gpusched/memsched`.
 //!
 //! Eviction order (matches the Go, including the convergence fix):
-//!   1. a container over its managed cap -> back to cap, regardless of tier
-//!      (overshoot within `cap_trim_tolerance` is left alone);
-//!   2. device-wide pressure -> above the protected floor, lowest tier first:
-//!        (a) take from containers more than `convergence_band` above their
-//!            weighted fair share, down to that share, furthest first;
-//!        (b) remainder in proportion to what each holds above its floor;
-//!   4. at/below the floor -> evicted last, best-effort.
+//!
+//! 1. a container over its managed cap -> back to cap, regardless of tier
+//!    (overshoot within `cap_trim_tolerance` is left alone);
+//! 2. device-wide pressure -> above the protected floor, lowest tier first:
+//!    (a) take from containers more than `convergence_band` above their weighted
+//!    fair share, down to that share, furthest first; (b) remainder in proportion
+//!    to what each holds above its floor;
+//! 4. at/below the floor -> evicted last, best-effort.
 //!
 //! Fair share (the piece a naive port gets wrong): the distributable pool is
 //! `threshold - Σ pinned_used - Σ floors`, and a container's share is

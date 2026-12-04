@@ -3,11 +3,12 @@
 //! Couples each tenant's compute to its memory (GVM §6.5): an unresolved page
 //! fault blocks GPU context switches, so a tenant whose working set is swapped
 //! out would stall everyone even under fair time-slicing. So:
-//!   * unlimited      -> compute Active, no eviction;
-//!   * memory-limited -> compute Active, evict cold pages above the floor
-//!                       (cold-cache eviction keeps compute);
-//!   * preempted      -> working set swapped out below floor -> DETACH compute
-//!                       (stops the stall), recover via swap-in when there's room.
+//!
+//! * unlimited      -> compute Active, no eviction;
+//! * memory-limited -> compute Active, evict cold pages above the floor
+//!   (cold-cache eviction keeps compute);
+//! * preempted      -> working set swapped out below floor -> DETACH compute
+//!   (stops the stall), recover via swap-in when there's room.
 //!
 //! The preempted classification must PERSIST `PREEMPT_PERSIST_PERIODS` periods
 //! before detaching, so a transient swapped spike (e.g. a process exiting) does

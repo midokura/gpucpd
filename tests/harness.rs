@@ -117,7 +117,7 @@ fn shadow_diff_matches_self_and_detects_divergence() {
         groups: vec![grp(1, 0, 0, 0), grp(2, 0, 0, 0)],
         stats: HashMap::from([(1, stat(600, 0)), (2, stat(500, 0))]),
     };
-    let got = shadow::replay(900, Knobs::exact(), &[frame.clone()]);
+    let got = shadow::replay(900, Knobs::exact(), std::slice::from_ref(&frame));
     assert!(shadow::diff(&got, &got).is_empty(), "identical streams: no diff");
 
     // A reference where the split is wrong (all 200 from group 1): diff flags both.
