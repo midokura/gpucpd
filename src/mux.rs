@@ -61,6 +61,14 @@ pub struct MuxConfig {
     /// Conservative GPU<->host bandwidth (bytes/s) seeding the switch-cost estimate
     /// until a real refill rate is observed.
     pub seed_bandwidth_bps: u64,
+    /// Deficit (us) a willing waker must exceed to preempt mid-slice. `None` defaults
+    /// to one slice: a tenant only preempts when it has fallen more than a full slice
+    /// behind its weighted share, so a fairly-rotating pair doesn't churn. Lowering it
+    /// (e.g. toward one switch cost) makes a woken tenant preempt sooner, but where
+    /// the switch cost approaches the woken tenant's period (fury's T400: ~2 s ≈ A's
+    /// 2 s), it only buys switching overhead and doubles eviction without helping —
+    /// so it's a per-GPU knob (`--mux-preempt-deficit-ms`), not a lower default.
+    pub preempt_deficit_us: Option<f64>,
 }
 
 impl Default for MuxConfig {
@@ -72,6 +80,7 @@ impl Default for MuxConfig {
             max_stall_us: 10_000_000, // 10 s
             host_park_budget: 2 << 30, // 2 GiB (main overrides from MemAvailable)
             seed_bandwidth_bps: 1_500_000_000, // 1.5 GiB/s, below a T400's measured ~1.9
+            preempt_deficit_us: None, // default: one slice (set per GPU via flag)
         }
     }
 }
@@ -447,13 +456,15 @@ impl TimeMultiplexer {
         //  * slice expiry — the weighted slice elapsed; rotate to the neediest candidate
         //    regardless of the blind signal, so nobody waits past the stall bound;
         //  * wakeup preemption — a willing waker is below its weighted share by more than
-        //    one switch cost (worth paying a switch to correct), once the incumbent has
-        //    had its minimum residency (which, with min_resident, bounds ping-pong).
+        //    the preempt deficit (default one slice, so a fairly-rotating pair doesn't
+        //    trigger), once the incumbent has had its minimum residency.
         let (switch_to, via_idle) = if idle && min_resident && neediest_wanting.is_some() {
             (neediest_wanting, true)
         } else if slice_expired {
             (neediest_any, false)
-        } else if min_resident && neediest_wanting.is_some_and(|w| self.deficit(w, weights) > switch_cost_us) {
+        } else if min_resident
+            && neediest_wanting.is_some_and(|w| self.deficit(w, weights) > self.cfg.preempt_deficit_us.unwrap_or(base))
+        {
             (neediest_wanting, false)
         } else {
             (None, false)
@@ -518,6 +529,7 @@ mod tests {
             max_stall_us: 60_000_000, // permissive: slice feasibility is not the constraint here
             host_park_budget: 100 * 1024 * MIB, // large; budget not the constraint here
             seed_bandwidth_bps: 10 * 1024 * MIB, // ~10 GiB/s -> cheap switch, short slice
+            preempt_deficit_us: None, // default: one slice (the tests that need a lower one set it)
         }
     }
     fn g(id: GroupId, tier: u32, cap: u64, floor: u64) -> Group {
@@ -781,6 +793,40 @@ mod tests {
         for w in switch_ticks.windows(2) {
             assert!(w[1] - w[0] >= min_gap_ticks, "no ping-pong faster than min residency: gap {}", w[1] - w[0]);
         }
+    }
+
+    #[test]
+    fn preempt_deficit_flag_makes_a_waker_preempt_sooner() {
+        // The --mux-preempt-deficit-ms knob: with a lower threshold a below-share
+        // waker preempts the incumbent earlier. Two continuous tenants; measure the
+        // first hand-off under the default (one slice) vs a one-switch-cost threshold.
+        let first_switch = |preempt_deficit_us: Option<f64>| -> i64 {
+            let mut c = cfg();
+            c.preempt_deficit_us = preempt_deficit_us;
+            let mut m = TimeMultiplexer::new(c);
+            let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
+            let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
+            let (x, y) = engage_pair(&mut m, &groups, &stats);
+            let busy = HashSet::from([x, y]);
+            let start = x;
+            for t in 0..600i64 {
+                let mut ds = directives(&groups);
+                if let MuxStatus::Engaged { active, .. } =
+                    m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
+                {
+                    if active != start {
+                        return t;
+                    }
+                }
+            }
+            i64::MAX
+        };
+        let default_switch = first_switch(None);
+        let lowered_switch = first_switch(Some(500_000.0)); // 0.5 s ~= one switch cost here
+        assert!(
+            lowered_switch < default_switch,
+            "a lower preempt deficit hands off sooner (lowered {lowered_switch} < default {default_switch})"
+        );
     }
 
     #[test]

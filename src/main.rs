@@ -132,12 +132,18 @@ fn main() {
             seed_bandwidth_bps: arg_u64(&args, "--mux-seed-bandwidth-mibps=")
                 .map(|m| m * MIB)
                 .unwrap_or(d.seed_bandwidth_bps),
+            // Mid-slice preemption threshold, in ms of accumulated deficit. Default
+            // (None) is one slice. Lower it per GPU only where the switch cost is well
+            // below the woken tenant's period; on fury's T400 (~2 s switch ~= A's 2 s
+            // period) lowering it only added switching overhead, so the default stands.
+            preempt_deficit_us: arg_u64(&args, "--mux-preempt-deficit-ms=").map(|ms| (ms * 1000) as f64),
         };
         eprintln!(
-            "  mux:      ENABLED overhead={} max_stall={}ms host_park_budget={}MiB",
+            "  mux:      ENABLED overhead={} max_stall={}ms host_park_budget={}MiB preempt_deficit={}",
             cfg.overhead_target,
             cfg.max_stall_us / 1000,
-            cfg.host_park_budget / MIB
+            cfg.host_park_budget / MIB,
+            cfg.preempt_deficit_us.map(|us| format!("{}ms", (us / 1000.0) as u64)).unwrap_or_else(|| "1 slice (default)".into())
         );
         Some(TimeMultiplexer::new(cfg))
     } else {
@@ -487,6 +493,7 @@ mod tests {
             max_stall_us: 60_000_000,
             host_park_budget: 100 * 1024 * MIB,
             seed_bandwidth_bps: 10 * 1024 * MIB, // ~10 GiB/s -> short, feasible slice
+            preempt_deficit_us: None,
         };
         let mut mux = TimeMultiplexer::new(cfg);
 
