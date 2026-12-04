@@ -447,13 +447,13 @@ impl TimeMultiplexer {
         //  * slice expiry — the weighted slice elapsed; rotate to the neediest candidate
         //    regardless of the blind signal, so nobody waits past the stall bound;
         //  * wakeup preemption — a willing waker is below its weighted share by more than
-        //    a slice (so a fairly-rotating pair doesn't trigger) once the incumbent has
-        //    had its minimum residency.
+        //    one switch cost (worth paying a switch to correct), once the incumbent has
+        //    had its minimum residency (which, with min_resident, bounds ping-pong).
         let (switch_to, via_idle) = if idle && min_resident && neediest_wanting.is_some() {
             (neediest_wanting, true)
         } else if slice_expired {
             (neediest_any, false)
-        } else if min_resident && neediest_wanting.is_some_and(|w| self.deficit(w, weights) > base) {
+        } else if min_resident && neediest_wanting.is_some_and(|w| self.deficit(w, weights) > switch_cost_us) {
             (neediest_wanting, false)
         } else {
             (None, false)
@@ -750,21 +750,36 @@ mod tests {
     }
 
     #[test]
-    fn busy_active_holds_its_slice() {
-        // The active tenant is computing and the parked one is idle: the active one
-        // keeps the device, no rotation.
+    fn continuous_pair_does_not_ping_pong_faster_than_min_residency() {
+        // Two tenants both continuously wanting the device will trade it back and
+        // forth (each is below the other's share once it has waited), but the
+        // min-residency guard (>= one switch cost) must stop them switching every
+        // tick — otherwise the overhead approaches 100%.
         let mut m = TimeMultiplexer::new(cfg());
         let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
         let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
-        let (active, _) = engage_pair(&mut m, &groups, &stats);
-        let busy = HashSet::from([active]);
-        for _ in 0..(MUX_IDLE_ROTATE_TICKS + 5) {
+        let (x, y) = engage_pair(&mut m, &groups, &stats);
+        let busy = HashSet::from([x, y]); // both always want
+        // switch cost here is ~0.5 s = 5 ticks at a 100 ms period.
+        let min_gap_ticks = 4i64;
+        let mut switch_ticks = Vec::new();
+        let mut prev: Option<GroupId> = None;
+        for t in 0..300i64 {
             let mut ds = directives(&groups);
-            if let MuxStatus::Engaged { active: a, .. } =
+            if let MuxStatus::Engaged { active, .. } =
                 m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
             {
-                assert_eq!(a, active, "a computing active tenant keeps its slice");
+                if prev != Some(active) {
+                    if prev.is_some() {
+                        switch_ticks.push(t);
+                    }
+                    prev = Some(active);
+                }
             }
+        }
+        assert!(switch_ticks.len() >= 2, "a continuous pair does rotate");
+        for w in switch_ticks.windows(2) {
+            assert!(w[1] - w[0] >= min_gap_ticks, "no ping-pong faster than min residency: gap {}", w[1] - w[0]);
         }
     }
 
@@ -781,22 +796,20 @@ mod tests {
         let (incumbent, parked) = engage_pair(&mut m, &groups, &stats);
         let busy = HashSet::from([incumbent]); // incumbent computes; parked reads idle forever
         let mut first_parked = None;
-        let mut held_early = true;
         for t in 0..200u32 {
             let mut ds = directives(&groups);
             if let MuxStatus::Engaged { active, .. } =
                 m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
             {
-                if active == parked && first_parked.is_none() {
+                if active == parked {
                     first_parked = Some(t);
-                }
-                if t < 10 && active != incumbent {
-                    held_early = false;
+                    break;
                 }
             }
         }
-        assert!(held_early, "the incumbent holds its slice early on, not an instant flip");
-        assert!(first_parked.is_some(), "a parked idle-reading tenant still gets the device at slice expiry");
+        // It gets the device within a bounded time — via preemption (it is below its
+        // share and assumed to want) or slice expiry — never only after the other exits.
+        assert!(first_parked.is_some(), "a parked idle-reading tenant still gets the device, not starved");
     }
 
     #[test]
