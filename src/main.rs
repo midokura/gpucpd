@@ -11,7 +11,7 @@ use gpucpd::compute::{ComputeClient, ComputeControl, ComputeEnforcer, NullComput
 use gpucpd::ipc::Server;
 use gpucpd::registry::Registry;
 use gpucpd::sched::gcgroup::{self, Compute, Controller};
-use gpucpd::swap::{DevGmemctl, FakeGmem, GmemControl};
+use gpucpd::swap::{DevGmemctl, FakeGmem, Forget, GmemControl};
 use gpucpd::types::GroupId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -158,7 +158,10 @@ fn tick(
     // counters for every live kernel group plus every registered tenant (the two can
     // briefly differ — a tenant may Hello just before it enrolls in-kernel, or linger
     // in-kernel a tick after Goodbye).
-    let kernel = gmem.list_groups().unwrap_or_default();
+    // None if the list failed: then caps are written as before and nothing is
+    // forgotten, since without the list nothing can be told apart.
+    let listed = gmem.list_groups().ok();
+    let kernel = listed.clone().unwrap_or_default();
     let mut ids: Vec<GroupId> = kernel.clone();
     for g in &groups {
         if !ids.contains(&g.id) {
@@ -209,6 +212,15 @@ fn tick(
             .unwrap_or_default();
         let resident = stats.get(&d.group).map(|s| s.resident).unwrap_or(0);
         let cap = ctrl.enforced_cap(d.group, d.evict_bytes, d.swap_in, resident, managed);
+        // Write only to a group the kernel has. SET is get-or-create, so writing to
+        // one that is absent -- the Sentry has not enrolled yet, or its last GPU
+        // process has exited and the kernel freed the group -- would conjure a
+        // group no sandbox holds, and the kernel never frees those by itself. The
+        // Sentry enrolls under its own static cap, so nothing is lost by waiting
+        // for it to appear.
+        if listed.as_ref().is_some_and(|k| !k.contains(&d.group)) {
+            continue;
+        }
         if let Err(e) = gmem.set_group_limit(d.group, cap, managed.floor) {
             eprintln!("gpucpd: set_group_limit(group={} cap={} floor={}) failed: {e}", d.group, cap, managed.floor);
         }
@@ -217,6 +229,25 @@ fn tick(
 
     if shadow {
         return; // plan + log only; never touch the device
+    }
+
+    // Free kernel groups no registered tenant owns. The kernel frees a group with
+    // its last enrolled process; what is left are groups with nothing enrolled --
+    // written to by SET in the instant after their sandbox's last process exited,
+    // or by an earlier daemon -- which nothing else would ever free. A group
+    // something is still enrolled in (a sandbox whose Hello was missed) answers
+    // InUse and is left alone.
+    if let Some(kernel) = &listed {
+        for &id in kernel {
+            if groups.iter().any(|g| g.id == id) {
+                continue;
+            }
+            match gmem.forget_group(id) {
+                Ok(Forget::Freed) => eprintln!("gpucpd: freed unowned gmem group {id:#x}"),
+                Ok(Forget::InUse) | Ok(Forget::NotFound) => {}
+                Err(e) => eprintln!("gpucpd: forget_group({id:#x}) failed: {e}"),
+            }
+        }
     }
 
     // Compute: fair-share the GPU among the memory-active tenants (credit, keyed on
@@ -306,13 +337,79 @@ mod tests {
     }
 
     #[test]
+    fn never_writes_a_group_the_kernel_does_not_have() {
+        // Registered, but its group is not in the kernel: the Sentry has not enrolled
+        // yet, or its processes have exited and the kernel freed the group. A SET
+        // would re-create it with nothing enrolled, so none is written.
+        let reg = reg_with(1, MemSpec { cap: 100 << 20, floor: 0 });
+        let mut fake = FakeGmem::new();
+        let mut ctrl = Controller::new(10_000 << 20);
+        let mut compute = NullCompute;
+        let mut enf = ComputeEnforcer::new();
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        assert!(fake.sets.is_empty(), "no SET before the Sentry enrolls");
+
+        // It enrolls: now capped every tick.
+        fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        assert_eq!(fake.applied_limit(1), Some((100 << 20, 0)));
+
+        // Its last process exits (pod Completed, not yet deleted, still registered):
+        // the kernel frees the group and it stays freed.
+        fake.unenroll(1);
+        let before = fake.sets.len();
+        for _ in 0..3 {
+            tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        }
+        assert_eq!(fake.sets.len(), before, "a freed group is not re-created");
+        assert!(fake.list_groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn forgets_unowned_groups_and_spares_live_ones() {
+        // Group 1 is registered; 2 is a leftover nothing is enrolled in (written by
+        // SET just after its sandbox's last process exited, then Goodbye); 3 is a
+        // live sandbox whose Hello the daemon missed.
+        let reg = reg_with(1, MemSpec { cap: 100 << 20, floor: 0 });
+        let mut fake = FakeGmem::new();
+        fake.set_stats(1, GroupStats { resident: 10 << 20, evicted: 0, swapped: 0 });
+        fake.set_group_limit(2, 64 << 20, 0).unwrap();
+        fake.set_stats(3, GroupStats { resident: 5 << 20, evicted: 0, swapped: 0 });
+        let mut ctrl = Controller::new(10_000 << 20);
+        let mut compute = NullCompute;
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, false);
+        assert!(!fake.forgets.contains(&1), "a registered tenant's group is never forgotten");
+        assert_eq!(fake.list_groups().unwrap(), vec![1, 3], "the leftover is freed, the live one kept");
+    }
+
+    #[test]
+    fn goodbye_then_leftover_is_freed() {
+        // A tenant's group lingers after Goodbye (SET raced its last process's exit).
+        // Once it is unregistered, the next tick frees it.
+        let reg = reg_with(1, MemSpec { cap: 100 << 20, floor: 0 });
+        let mut fake = FakeGmem::new();
+        fake.set_group_limit(1, 100 << 20, 0).unwrap(); // in the kernel, nothing enrolled
+        let mut ctrl = Controller::new(10_000 << 20);
+        let mut compute = NullCompute;
+        let mut enf = ComputeEnforcer::new();
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        assert_eq!(fake.list_groups().unwrap(), vec![1], "kept while registered");
+        reg.lock().unwrap().remove(1); // Goodbye
+        tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut enf, 1_000_000.0, false);
+        assert!(fake.list_groups().unwrap().is_empty(), "freed after Goodbye");
+    }
+
+    #[test]
     fn shadow_mode_writes_no_cap() {
         let reg = reg_with(1, MemSpec { cap: 50 << 20, floor: 0 });
         let mut fake = FakeGmem::new();
         fake.set_stats(1, GroupStats { resident: 100 << 20, evicted: 0, swapped: 0 });
         let mut ctrl = Controller::new(10_000 << 20);
         let mut compute = NullCompute;
+        fake.set_group_limit(2, 64 << 20, 0).unwrap(); // an unowned leftover
+        fake.sets.clear();
         tick(&mut ctrl, &reg, &mut fake, &mut compute, &mut ComputeEnforcer::new(), 1_000_000.0, true); // shadow
-        assert_eq!(fake.applied_limit(1), None, "shadow mode must not touch the device");
+        assert!(fake.sets.is_empty(), "shadow mode must not touch the device");
+        assert!(fake.forgets.is_empty(), "shadow mode must not forget groups");
     }
 }
