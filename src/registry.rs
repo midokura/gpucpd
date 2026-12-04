@@ -68,6 +68,13 @@ impl Registry {
         self.groups.get(&group).map(|e| e.tsg_ids.clone()).unwrap_or_default()
     }
 
+    /// Each group's GPU assignment (the `gpu_uuids` from its Hello). A group with no
+    /// GPU listed maps to an empty vec — the caller treats that as the single default
+    /// GPU, so a node whose Hellos omit the UUID behaves exactly as the single-GPU node.
+    pub fn group_gpus(&self) -> HashMap<GroupId, Vec<String>> {
+        self.groups.values().map(|e| (e.group, e.gpu_uuids.clone())).collect()
+    }
+
     /// Σ pinned caps + Σ managed floors — the input to the pinned-admission
     /// invariant (`Σ pinned + Σ floors ≤ physical`).
     pub fn reserved_bytes(&self) -> u64 {

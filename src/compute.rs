@@ -64,24 +64,52 @@ impl ComputeControl for NullCompute {
 /// `ProcGpusched` drives the ghost runlist control at
 /// `/proc/driver/nvidia/gpusched`. Commands are one line each:
 /// `ts <pid> <us>`, `detach <pid>`, `attach <pid>`, `poll`. Reading the file
-/// yields per-pid lines `pid <p> active <0|1> [tsgs <n>]` (optionally prefixed
-/// `dev <bus-id>` on a per-GPU driver — ignored here; the single-GPU node is
-/// `AllGPUs`, multi-GPU per-GPU planners are a follow-up).
+/// yields per-pid lines `pid <p> active <0|1> [tsgs <n>]`, each optionally
+/// prefixed `dev <bus-id>` on a multi-GPU driver.
+///
+/// A single handle may be scoped to one GPU by its PCI bus id (`with_dev`): then
+/// every command carries a trailing `dev <bus>` so the driver applies it to that
+/// GPU's runlist only, and `poll_active` returns only that GPU's pids. With no dev
+/// (the single-GPU node, `AllGPUs`) commands and polling are unscoped — identical
+/// to before this change, so a one-GPU node behaves exactly as it did.
 pub struct ProcGpusched {
     path: PathBuf,
+    /// PCI bus id this handle is scoped to, or `None` for all GPUs.
+    dev: Option<String>,
 }
 
 impl ProcGpusched {
     pub const DEFAULT_PATH: &'static str = "/proc/driver/nvidia/gpusched";
 
     pub fn new<P: AsRef<Path>>(path: P) -> Self {
-        ProcGpusched { path: path.as_ref().to_path_buf() }
+        ProcGpusched { path: path.as_ref().to_path_buf(), dev: None }
+    }
+
+    /// Scope this handle to one GPU by PCI bus id (e.g. `0000:01:00.0`).
+    pub fn with_dev<P: AsRef<Path>>(path: P, bus: impl Into<String>) -> Self {
+        ProcGpusched { path: path.as_ref().to_path_buf(), dev: Some(bus.into()) }
     }
 
     fn write_cmd(&self, cmd: &str) -> io::Result<()> {
         let mut f = OpenOptions::new().write(true).open(&self.path)?;
-        f.write_all(cmd.as_bytes())
+        // Append the device suffix so a per-GPU handle only touches its GPU.
+        let line = match &self.dev {
+            Some(bus) => format!("{cmd} dev {bus}"),
+            None => cmd.to_string(),
+        };
+        f.write_all(line.as_bytes())
     }
+}
+
+/// Whether a report line belongs to the GPU a handle is scoped to. An unscoped
+/// handle (`want == None`) keeps every line. A scoped handle keeps a line only if
+/// it carries a matching `dev <bus>` prefix; a line with no dev prefix is ambiguous
+/// on a multi-GPU driver, so a scoped handle drops it (the driver always prefixes
+/// per-GPU reports) while an unscoped handle keeps it (the single-GPU case).
+fn line_matches_dev(line: &str, want: Option<&str>) -> bool {
+    let Some(want) = want else { return true };
+    let mut f = line.split_whitespace();
+    matches!((f.next(), f.next()), (Some("dev"), Some(bus)) if bus == want)
 }
 
 /// Parse one `[dev <bus>] pid <p> active <0|1> [tsgs <n>]` report line.
@@ -119,8 +147,12 @@ impl ComputeControl for ProcGpusched {
         // (one tick of lag, which the idle hysteresis already tolerates).
         let mut s = String::new();
         OpenOptions::new().read(true).open(&self.path)?.read_to_string(&mut s)?;
-        let map: HashMap<u32, TenantState> =
-            s.lines().filter_map(parse_tenant_line).collect();
+        // A device-scoped handle keeps only its GPU's lines; an unscoped one keeps all.
+        let map: HashMap<u32, TenantState> = s
+            .lines()
+            .filter(|l| line_matches_dev(l, self.dev.as_deref()))
+            .filter_map(parse_tenant_line)
+            .collect();
         let _ = self.write_cmd("poll"); // best-effort; the snapshot we return is valid
         Ok(map)
     }
@@ -524,6 +556,35 @@ mod tests {
         assert_eq!(m.get(&100), Some(&TenantState { active: true, tsgs: 3 }));
         assert_eq!(m.get(&200), Some(&TenantState { active: false, tsgs: 1 }));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dev_scoped_handle_prefixes_commands_and_filters_poll() {
+        let path = std::env::temp_dir().join(format!("gpucpd-gpusched-dev-{}.txt", std::process::id()));
+        // A multi-GPU report: two GPUs, same pid namespace.
+        std::fs::write(
+            &path,
+            "dev 0000:01:00.0 pid 100 active 1 tsgs 3\ndev 0000:02:00.0 pid 200 active 1 tsgs 1\n",
+        )
+        .unwrap();
+        let mut a = ProcGpusched::with_dev(&path, "0000:01:00.0");
+        let m = a.poll_active().unwrap();
+        assert_eq!(m.get(&100), Some(&TenantState { active: true, tsgs: 3 }), "GPU-A handle sees its pid");
+        assert!(!m.contains_key(&200), "GPU-A handle does not see GPU-B's pid");
+        // A command from a scoped handle carries the dev suffix.
+        a.set_timeslice(7, 4000).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with("ts 7 4000 dev 0000:01:00.0"), "command carries dev suffix: {written:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unscoped_handle_sees_all_and_keeps_undeved_lines() {
+        assert!(line_matches_dev("pid 5 active 1", None), "unscoped keeps an undeved line");
+        assert!(line_matches_dev("dev 0000:01:00.0 pid 5 active 1", None), "unscoped keeps a deved line");
+        assert!(line_matches_dev("dev 0000:01:00.0 pid 5 active 1", Some("0000:01:00.0")), "scoped keeps its dev");
+        assert!(!line_matches_dev("dev 0000:02:00.0 pid 5 active 1", Some("0000:01:00.0")), "scoped drops other dev");
+        assert!(!line_matches_dev("pid 5 active 1", Some("0000:01:00.0")), "scoped drops an undeved line");
     }
 
     fn client(pid: u32, weight: u64, idle: bool, tsgs: u32) -> EnforceClient {

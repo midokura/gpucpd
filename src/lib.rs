@@ -14,11 +14,13 @@
 
 pub mod compute;
 pub mod cpuweight;
+pub mod gpu;
 pub mod ipc;
 pub mod mux;
 pub mod proto;
 pub mod registry;
 pub mod sched;
+pub mod scheduler;
 pub mod shadow;
 pub mod swap;
 pub mod types;
