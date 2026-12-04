@@ -113,6 +113,11 @@ pub struct TimeMultiplexer {
     /// Decayed active-wall-time per candidate over ~`MUX_FAIRNESS_WINDOW_US`, the
     /// credit a weighted waker's preemption is judged against (CFS-style).
     service_us: HashMap<GroupId, f64>,
+    /// Tenants that left the device via the idle yield and haven't shown activity
+    /// since. Only these are assumed NOT to want the device — a tenant parked by
+    /// slice expiry or preemption while working keeps wanting, because the gpusched
+    /// signal can't see a context stalled mid-kernel under detach.
+    yielded_idle: HashSet<GroupId>,
 }
 
 impl TimeMultiplexer {
@@ -129,6 +134,7 @@ impl TimeMultiplexer {
             active_idle_ticks: 0,
             last_active_refill: 0,
             service_us: HashMap::new(),
+            yielded_idle: HashSet::new(),
         }
     }
 
@@ -350,6 +356,7 @@ impl TimeMultiplexer {
         incumbent_wants: bool,
     ) {
         self.service_us.retain(|k, _| candidates.contains(k));
+        self.yielded_idle.retain(|k| candidates.contains(k));
         for &id in candidates {
             self.service_us.entry(id).or_insert(0.0);
         }
@@ -357,6 +364,11 @@ impl TimeMultiplexer {
         let decay = (-period_us / MUX_FAIRNESS_WINDOW_US).exp();
         for v in self.service_us.values_mut() {
             *v *= decay;
+        }
+        // A tenant the driver reports computing has clearly woken: it wants the device
+        // again, so clear its "yielded idle" mark.
+        if let Some(b) = busy {
+            self.yielded_idle.retain(|id| !b.contains(id));
         }
         let slice_for = |id: GroupId| base * (weights[&id] as f64 / mean_w);
 
@@ -371,6 +383,7 @@ impl TimeMultiplexer {
                 self.active = Some(a);
                 self.residency_us = 0.0;
                 self.active_idle_ticks = 0;
+                self.yielded_idle.remove(&a);
                 *self.service_us.get_mut(&a).unwrap() += period_us;
                 return;
             }
@@ -385,25 +398,71 @@ impl TimeMultiplexer {
             self.active_idle_ticks += 1;
         }
 
-        let wants = |id: GroupId| if id == a { incumbent_wants } else { busy.is_none_or(|b| b.contains(&id)) };
-        // The neediest tenant (other than the incumbent) that wants to run.
-        let waker = candidates
-            .iter()
-            .copied()
-            .filter(|&id| id != a && wants(id))
-            .max_by(|&x, &y| self.deficit(x, weights).total_cmp(&self.deficit(y, weights)));
+        // Whether a parked tenant wants the device. The gpusched `active` flag is
+        // BLIND to a tenant stalled mid-kernel under detach (its GPFIFO entry is
+        // already consumed, GP_PUT doesn't advance while it faults, so it reads
+        // active=0). So a parked tenant is assumed to want the device — every latched
+        // candidate is an over-budget thrasher by construction — UNLESS it left via
+        // the idle yield and hasn't shown activity since. The incumbent's own want is
+        // the compute/refill signal.
+        let wants = |id: GroupId| -> bool {
+            if id == a {
+                incumbent_wants
+            } else {
+                match busy {
+                    Some(b) => b.contains(&id) || !self.yielded_idle.contains(&id),
+                    None => true,
+                }
+            }
+        };
+
+        // Neediest other candidate overall (for slice rotation, which must proceed
+        // whatever the blind signal says) and neediest that wants (for idle yield and
+        // wakeup preemption).
+        let mut neediest_any: Option<GroupId> = None;
+        let mut neediest_wanting: Option<GroupId> = None;
+        let (mut best_any, mut best_wanting) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &id in candidates {
+            if id == a {
+                continue;
+            }
+            let d = self.deficit(id, weights);
+            if d > best_any {
+                best_any = d;
+                neediest_any = Some(id);
+            }
+            if wants(id) && d > best_wanting {
+                best_wanting = d;
+                neediest_wanting = Some(id);
+            }
+        }
 
         let min_resident = self.residency_us >= switch_cost_us;
         let idle = self.active_idle_ticks >= MUX_IDLE_ROTATE_TICKS;
         let slice_expired = self.residency_us >= slice_for(a);
 
-        let switch_to = match waker {
-            Some(w) if idle && min_resident => Some(w),
-            Some(w) if slice_expired => Some(w),
-            Some(w) if min_resident && self.deficit(w, weights) > base => Some(w),
-            _ => None,
+        // Three ways to switch, each guarded against ping-pong:
+        //  * idle yield — incumbent idle and its switch-in amortized; hand to a willing
+        //    waker (its own voluntary departure is marked so it isn't instantly recalled);
+        //  * slice expiry — the weighted slice elapsed; rotate to the neediest candidate
+        //    regardless of the blind signal, so nobody waits past the stall bound;
+        //  * wakeup preemption — a willing waker is below its weighted share by more than
+        //    a slice (so a fairly-rotating pair doesn't trigger) once the incumbent has
+        //    had its minimum residency.
+        let (switch_to, via_idle) = if idle && min_resident && neediest_wanting.is_some() {
+            (neediest_wanting, true)
+        } else if slice_expired {
+            (neediest_any, false)
+        } else if min_resident && neediest_wanting.is_some_and(|w| self.deficit(w, weights) > base) {
+            (neediest_wanting, false)
+        } else {
+            (None, false)
         };
         if let Some(w) = switch_to {
+            if via_idle {
+                self.yielded_idle.insert(a); // the incumbent chose to leave while idle
+            }
+            self.yielded_idle.remove(&w); // the next tenant is being scheduled -> wants
             self.active = Some(w);
             self.residency_us = 0.0;
             self.active_idle_ticks = 0;
@@ -427,6 +486,7 @@ impl TimeMultiplexer {
         self.residency_us = 0.0;
         self.active_idle_ticks = 0;
         self.service_us.clear();
+        self.yielded_idle.clear();
     }
 
     /// Not over budget (or too few candidates): normal squeeze stands.
@@ -690,25 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_incumbent_holds_when_nobody_else_wants() {
-        // If the active tenant is idle but the parked tenant doesn't want the device
-        // either, there is no point switching (and paying a switch cost): hold.
-        let mut m = TimeMultiplexer::new(cfg());
-        let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
-        let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
-        let (active, _) = engage_pair(&mut m, &groups, &stats);
-        let busy = HashSet::new(); // nobody wants the device
-        for _ in 0..(MUX_IDLE_ROTATE_TICKS + 5) {
-            let mut ds = directives(&groups);
-            if let MuxStatus::Engaged { active: a, .. } =
-                m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
-            {
-                assert_eq!(a, active, "no willing waker -> incumbent holds");
-            }
-        }
-    }
-
-    #[test]
     fn busy_active_holds_its_slice() {
         // The active tenant is computing and the parked one is idle: the active one
         // keeps the device, no rotation.
@@ -728,38 +769,74 @@ mod tests {
     }
 
     #[test]
-    fn starved_waker_below_share_preempts_the_incumbent() {
-        // gvisor-fury's fairness regression: a periodic tenant must not be starved
-        // behind the continuous one's whole slice. After the incumbent has hogged the
-        // device (partner parked and idle, so its service decays far below its share),
-        // the partner raising its hand (gpusched-active) preempts the incumbent once
-        // the incumbent has had its minimum residency.
+    fn slice_expiry_rotates_to_a_parked_tenant_reading_idle() {
+        // gvisor-fury's a3c252a regression: a tenant parked while stalled mid-kernel
+        // reads gpusched-idle (its GPFIFO entry already consumed, GP_PUT frozen under
+        // detach), so it never appears in `busy`. It must still get the device at slice
+        // expiry — it is an over-budget thrasher by construction — not wait until the
+        // other pod exits (B was parked ~60 s and completed one pass).
         let mut m = TimeMultiplexer::new(cfg());
         let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
         let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
-        let (incumbent, waker) = engage_pair(&mut m, &groups, &stats);
-        // Incumbent hogs: only it is busy, the partner is parked and idle.
-        let hog = HashSet::from([incumbent]);
-        for _ in 0..80 {
-            let mut ds = directives(&groups);
-            let s = m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&hog), &mut ds);
-            assert!(matches!(s, MuxStatus::Engaged { active, .. } if active == incumbent), "incumbent hogs while alone-busy");
-        }
-        // The partner wakes with pending work, far below its share: it should take over.
-        let both = HashSet::from([incumbent, waker]);
-        let mut preempted_at = None;
-        for t in 0..10 {
+        let (incumbent, parked) = engage_pair(&mut m, &groups, &stats);
+        let busy = HashSet::from([incumbent]); // incumbent computes; parked reads idle forever
+        let mut first_parked = None;
+        let mut held_early = true;
+        for t in 0..200u32 {
             let mut ds = directives(&groups);
             if let MuxStatus::Engaged { active, .. } =
-                m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&both), &mut ds)
+                m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
             {
-                if active == waker {
-                    preempted_at = Some(t);
-                    break;
+                if active == parked && first_parked.is_none() {
+                    first_parked = Some(t);
+                }
+                if t < 10 && active != incumbent {
+                    held_early = false;
                 }
             }
         }
-        assert!(preempted_at.is_some(), "a starved waker preempts; it is not held behind the full slice");
-        assert!(preempted_at.unwrap() <= 1, "preemption is prompt once below-share + min residency hold");
+        assert!(held_early, "the incumbent holds its slice early on, not an instant flip");
+        assert!(first_parked.is_some(), "a parked idle-reading tenant still gets the device at slice expiry");
+    }
+
+    #[test]
+    fn periodic_tenant_is_not_starved_by_a_continuous_one() {
+        // fury's A/B workload in miniature: a periodic tenant (short bursts, idle
+        // between) sharing with a continuous one at equal weight. The periodic tenant
+        // must be served repeatedly — not starved behind the continuous tenant's
+        // slices — while the continuous one, which demands more, keeps most of the
+        // device.
+        let mut m = TimeMultiplexer::new(cfg());
+        let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
+        let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
+        let (cont, periodic) = engage_pair(&mut m, &groups, &stats);
+        let (mut cont_ticks, mut periodic_ticks, mut periodic_turns) = (0u32, 0u32, 0u32);
+        let mut was_periodic = false;
+        for t in 0..1000u32 {
+            // Continuous tenant always busy; periodic tenant busy for a 3-tick burst
+            // every 40 ticks.
+            let mut busy = HashSet::from([cont]);
+            if t % 40 < 3 {
+                busy.insert(periodic);
+            }
+            let mut ds = directives(&groups);
+            if let MuxStatus::Engaged { active, .. } =
+                m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
+            {
+                if active == periodic {
+                    periodic_ticks += 1;
+                    periodic_turns += u32::from(!was_periodic);
+                    was_periodic = true;
+                } else {
+                    cont_ticks += 1;
+                    was_periodic = false;
+                }
+            }
+        }
+        assert!(periodic_turns >= 3, "periodic tenant served repeatedly, not starved (turns={periodic_turns})");
+        assert!(
+            cont_ticks > periodic_ticks,
+            "the continuous tenant keeps most of the device ({cont_ticks} vs {periodic_ticks})"
+        );
     }
 }
