@@ -92,9 +92,12 @@ impl ProcGpusched {
 
     fn write_cmd(&self, cmd: &str) -> io::Result<()> {
         let mut f = OpenOptions::new().write(true).open(&self.path)?;
-        // Append the device suffix so a per-GPU handle only touches its GPU.
+        // Append the bus id so a per-GPU handle only touches its GPU. Bare, with
+        // no "dev" keyword: the driver parses "<cmd> <pid> [<us>] DDDD:BB:SS[.F]"
+        // and returns EINVAL for anything else (verified on fury). Only the
+        // report lines carry a "dev <bus>" prefix.
         let line = match &self.dev {
-            Some(bus) => format!("{cmd} dev {bus}"),
+            Some(bus) => format!("{cmd} {bus}"),
             None => cmd.to_string(),
         };
         f.write_all(line.as_bytes())
@@ -571,10 +574,13 @@ mod tests {
         let m = a.poll_active().unwrap();
         assert_eq!(m.get(&100), Some(&TenantState { active: true, tsgs: 3 }), "GPU-A handle sees its pid");
         assert!(!m.contains_key(&200), "GPU-A handle does not see GPU-B's pid");
-        // A command from a scoped handle carries the dev suffix.
+        // A command from a scoped handle carries the bare bus id as its last
+        // argument: the driver's write parser (ghost_parse_gpu) takes
+        // "<cmd> <pid> [<us>] DDDD:BB:SS[.F]" and rejects a "dev" keyword with
+        // EINVAL. Only the *report* lines are prefixed "dev <bus>".
+        std::fs::write(&path, "").unwrap(); // the fake is a plain file: clear the report first
         a.set_timeslice(7, 4000).unwrap();
-        let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.starts_with("ts 7 4000 dev 0000:01:00.0"), "command carries dev suffix: {written:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ts 7 4000 0000:01:00.0");
         let _ = std::fs::remove_file(&path);
     }
 
