@@ -48,7 +48,9 @@ impl MemSched {
     }
 
     /// Pressure threshold: physical minus per-container headroom for every container.
-    fn threshold(&self, n: usize) -> u64 {
+    /// This is the device memory actually usable by managed residency — the same
+    /// budget the over-budget time-multiplex policy compares working sets against.
+    pub fn threshold(&self, n: usize) -> u64 {
         let h = (n as u64).saturating_mul(self.headroom_per_container);
         self.physical.saturating_sub(h)
     }

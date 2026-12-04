@@ -127,6 +127,14 @@ impl Controller {
         self.mem.set_headroom_per_container(bytes);
     }
 
+    /// Device memory usable by managed residency for `n` containers: physical minus
+    /// the per-container headroom. The over-budget time-multiplex policy compares the
+    /// lowest-tier working sets against this, not raw physical (contexts hold device
+    /// memory the gmem counters never see — same reason memsched reserves headroom).
+    pub fn usable_memory(&self, n_containers: usize) -> u64 {
+        self.mem.threshold(n_containers)
+    }
+
     /// Configure convergence band, step-1 cap-trim tolerance, and swap-in slack.
     /// The server sets the `DEFAULT_*` values; they default to 0 so unit tests see
     /// exact thresholds.
