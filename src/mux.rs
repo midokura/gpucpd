@@ -38,6 +38,9 @@ use std::collections::{HashMap, HashSet};
 pub const MUX_THRASH_WINDOW: u32 = 8;
 pub const MUX_THRASH_MIN: u32 = 5;
 
+/// Ticks the active tenant must stay idle before its slice is ended early.
+pub const MUX_IDLE_ROTATE_TICKS: u32 = 5;
+
 /// Operator configuration for the time-multiplex policy.
 #[derive(Clone, Copy, Debug)]
 pub struct MuxConfig {
@@ -77,7 +80,10 @@ pub enum MuxStatus {
     /// set wouldn't fit host RAM: fell back to squeeze.
     FellBack,
     /// Multiplexing: `active` runs full-speed; the other candidates are parked.
-    Engaged { active: GroupId, parked: usize, slice_us: u64 },
+    /// `overhead_permille` is the achieved switching overhead switch_cost/slice ×1000
+    /// (the design targets `overhead_target`, but a slice pinned at the stall ceiling
+    /// can exceed it — on the T400 ~2 s switches at a 10 s slice gave ~200‰).
+    Engaged { active: GroupId, parked: usize, slice_us: u64, overhead_permille: u32 },
 }
 
 pub struct TimeMultiplexer {
@@ -92,6 +98,12 @@ pub struct TimeMultiplexer {
     active: Option<GroupId>,
     slice_remaining_us: f64,
     bandwidth_bps: f64,
+    /// Consecutive ticks the active tenant has been idle (not computing, not pulling
+    /// its set in). Past `MUX_IDLE_ROTATE_TICKS` the slice ends early so a parked
+    /// tenant gets the device the idle one isn't using (work conservation).
+    active_idle_ticks: u32,
+    /// The active tenant's resident increase (refill) observed this tick.
+    last_active_refill: u64,
 }
 
 impl TimeMultiplexer {
@@ -105,6 +117,8 @@ impl TimeMultiplexer {
             prev_resident: HashMap::new(),
             active: None,
             slice_remaining_us: 0.0,
+            active_idle_ticks: 0,
+            last_active_refill: 0,
         }
     }
 
@@ -119,12 +133,14 @@ impl TimeMultiplexer {
     /// resident baseline for every group so a newly-active tenant has one.
     fn observe_bandwidth(&mut self, groups: &[Group], stats: &HashMap<GroupId, GroupStats>, period_us: f64) {
         let active = self.active;
+        self.last_active_refill = 0;
         for g in groups {
             let now = stats.get(&g.id).map(|s| s.resident).unwrap_or(0);
             let prev = self.prev_resident.insert(g.id, now);
             if Some(g.id) == active {
                 if let Some(p) = prev {
                     let refill = now.saturating_sub(p); // increase only
+                    self.last_active_refill = refill;
                     if refill > (64 << 20) && period_us > 0.0 {
                         let observed = refill as f64 / (period_us / 1e6);
                         self.bandwidth_bps = 0.7 * self.bandwidth_bps + 0.3 * observed;
@@ -179,6 +195,7 @@ impl TimeMultiplexer {
         groups: &[Group],
         stats: &HashMap<GroupId, GroupStats>,
         period_us: f64,
+        busy: Option<&HashSet<GroupId>>,
         directives: &mut [Directive],
     ) -> MuxStatus {
         self.observe_bandwidth(groups, stats, period_us);
@@ -240,8 +257,31 @@ impl TimeMultiplexer {
         }
         let base = base.max(period_us);
 
+        // Work conservation: if the current active tenant is idle — not computing
+        // (gpusched's active flag, one tick lagged via `busy`), not refilling, and not
+        // being evicted — for MUX_IDLE_ROTATE_TICKS, end its slice early so a parked
+        // tenant gets the device it isn't using. Only when compute idleness is known
+        // (`busy` is Some); memory stillness alone can't tell idle from compute-bound.
+        let early_end = match (busy, self.active) {
+            (Some(busy), Some(a)) if candidates.contains(&a) => {
+                let computing = busy.contains(&a);
+                let refilling = self.last_active_refill >= (16 << 20);
+                let being_evicted = (self.evict_history.get(&a).copied().unwrap_or(0) & 1) == 1;
+                if !computing && !refilling && !being_evicted {
+                    self.active_idle_ticks += 1;
+                } else {
+                    self.active_idle_ticks = 0;
+                }
+                self.active_idle_ticks >= MUX_IDLE_ROTATE_TICKS
+            }
+            _ => {
+                self.active_idle_ticks = 0;
+                false
+            }
+        };
+
         // Pick / rotate the active tenant, resetting its countdown on a fresh slice.
-        self.advance_slice(&candidates, period_us, base, mean_w, &weights);
+        self.advance_slice(&candidates, period_us, base, mean_w, &weights, early_end);
         let active = self.active.expect("engaged implies an active tenant");
 
         // Host-RAM budget: the parked tenants' GPU data lives in host RAM, uncharged.
@@ -274,7 +314,13 @@ impl TimeMultiplexer {
             }
         }
         let active_slice = base * (weights[&active] as f64 / mean_w);
-        MuxStatus::Engaged { active, parked: candidates.len() - 1, slice_us: active_slice as u64 }
+        let overhead_permille = if active_slice > 0.0 { (switch / active_slice * 1000.0) as u32 } else { 0 };
+        MuxStatus::Engaged {
+            active,
+            parked: candidates.len() - 1,
+            slice_us: active_slice as u64,
+            overhead_permille,
+        }
     }
 
     /// Choose the active tenant: keep the current one until its slice expires, then
@@ -287,6 +333,7 @@ impl TimeMultiplexer {
         base: f64,
         mean_w: f64,
         weights: &HashMap<GroupId, u64>,
+        early_end: bool,
     ) {
         let slice_for = |id: GroupId| base * (weights[&id] as f64 / mean_w);
         match self.active.filter(|a| candidates.contains(a)) {
@@ -294,14 +341,16 @@ impl TimeMultiplexer {
                 let a = candidates[0];
                 self.active = Some(a);
                 self.slice_remaining_us = slice_for(a);
+                self.active_idle_ticks = 0;
             }
             Some(a) => {
                 self.slice_remaining_us -= period_us;
-                if self.slice_remaining_us <= 0.0 {
+                if early_end || self.slice_remaining_us <= 0.0 {
                     let i = candidates.iter().position(|&c| c == a).unwrap();
                     let next = candidates[(i + 1) % candidates.len()];
                     self.active = Some(next);
                     self.slice_remaining_us = slice_for(next);
+                    self.active_idle_ticks = 0;
                 }
             }
         }
@@ -382,7 +431,7 @@ mod tests {
                 }
             }
             ds = directives(groups);
-            last = m.plan(usable, groups, &stats, PERIOD, &mut ds);
+            last = m.plan(usable, groups, &stats, PERIOD, None, &mut ds);
         }
         (last, ds)
     }
@@ -438,7 +487,7 @@ mod tests {
             (parked, GroupStats { resident: 2 * MIB, evicted: 900 * MIB, swapped: 2498 * MIB }),
         ]);
         let mut ds = directives(&groups);
-        let status = m.plan(3 * 1024 * MIB, &groups, &refilled, PERIOD, &mut ds);
+        let status = m.plan(3 * 1024 * MIB, &groups, &refilled, PERIOD, None, &mut ds);
         assert!(
             matches!(status, MuxStatus::Engaged { .. }),
             "must stay engaged after the active tenant refills, got {status:?}"
@@ -458,7 +507,7 @@ mod tests {
                 s.evicted += 100 * MIB;
             }
             let mut ds = directives(&groups);
-            if let MuxStatus::Engaged { active, .. } = m.plan(3 * 1024 * MIB, &groups, &live, PERIOD, &mut ds) {
+            if let MuxStatus::Engaged { active, .. } = m.plan(3 * 1024 * MIB, &groups, &live, PERIOD, None, &mut ds) {
                 seen.insert(active);
             }
         }
@@ -480,7 +529,7 @@ mod tests {
                 s.evicted += 100 * MIB;
             }
             let mut ds = directives(&groups);
-            if let MuxStatus::Engaged { active, slice_us, .. } = m.plan(3 * 1024 * MIB, &groups, &live, PERIOD, &mut ds) {
+            if let MuxStatus::Engaged { active, slice_us, .. } = m.plan(3 * 1024 * MIB, &groups, &live, PERIOD, None, &mut ds) {
                 slice_of.entry(active).or_insert(slice_us);
             }
         }
@@ -510,7 +559,7 @@ mod tests {
         let mut last = MuxStatus::NotEngaged;
         for _ in 0..12 {
             let mut ds = directives(&groups);
-            last = m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, &mut ds); // evicted never climbs
+            last = m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, None, &mut ds); // evicted never climbs
         }
         assert_eq!(last, MuxStatus::NotEngaged, "a flat cold tail is not thrashing");
     }
@@ -538,5 +587,57 @@ mod tests {
         let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
         let (status, _) = run(&mut m, 3 * 1024 * MIB, &groups, &stats, 10);
         assert_eq!(status, MuxStatus::FellBack, "unaffordable switch cost -> fall back");
+    }
+
+    #[test]
+    fn ends_slice_early_when_active_tenant_goes_idle() {
+        // The slice is multi-second (tens of ticks), but once the active tenant goes
+        // compute-idle (not in `busy`, resident stable, not being evicted) it should
+        // yield to the parked tenant after MUX_IDLE_ROTATE_TICKS rather than hold the
+        // device idle for the rest of its slice (fury's work-conservation follow-up).
+        let mut m = TimeMultiplexer::new(cfg());
+        let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
+        let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
+        let (status, _) = run(&mut m, 3 * 1024 * MIB, &groups, &stats, 10); // engage, active = 1
+        let active = match status {
+            MuxStatus::Engaged { active, .. } => active,
+            other => panic!("expected Engaged, got {other:?}"),
+        };
+        let busy: HashSet<GroupId> = HashSet::new(); // nobody computing -> active is idle
+        let mut rotated_at = None;
+        for t in 0..(MUX_IDLE_ROTATE_TICKS + 3) {
+            let mut ds = directives(&groups);
+            if let MuxStatus::Engaged { active: a, .. } =
+                m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
+            {
+                if a != active && rotated_at.is_none() {
+                    rotated_at = Some(t);
+                }
+            }
+        }
+        assert_eq!(rotated_at, Some(MUX_IDLE_ROTATE_TICKS - 1), "rotates on the k-th idle tick");
+    }
+
+    #[test]
+    fn busy_active_holds_its_slice() {
+        // Same setup, but the active tenant IS computing (in `busy`): it must keep the
+        // device for its full slice, not be rotated off.
+        let mut m = TimeMultiplexer::new(cfg());
+        let groups = vec![g(1, 0, 3 * 1024 * MIB, 0), g(2, 0, 3 * 1024 * MIB, 0)];
+        let stats = HashMap::from([(1, st(2 * 1024 * MIB, 500 * MIB)), (2, st(2 * 1024 * MIB, 500 * MIB))]);
+        let (status, _) = run(&mut m, 3 * 1024 * MIB, &groups, &stats, 10);
+        let active = match status {
+            MuxStatus::Engaged { active, .. } => active,
+            other => panic!("expected Engaged, got {other:?}"),
+        };
+        let busy: HashSet<GroupId> = HashSet::from([active]); // active is computing
+        for _ in 0..(MUX_IDLE_ROTATE_TICKS + 5) {
+            let mut ds = directives(&groups);
+            if let MuxStatus::Engaged { active: a, .. } =
+                m.plan(3 * 1024 * MIB, &groups, &stats, PERIOD, Some(&busy), &mut ds)
+            {
+                assert_eq!(a, active, "a computing active tenant keeps its slice");
+            }
+        }
     }
 }

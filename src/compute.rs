@@ -363,6 +363,10 @@ pub struct ComputeEnforcer {
     /// Pids currently detached for memory reasons (stage-1 edge state).
     mem_detached: HashSet<u32>,
     ticks: u64,
+    /// Pids the driver reported as active (on the runlist) at the last poll. The
+    /// time-multiplex policy reads this (one tick lagged) to end an active slice
+    /// early when its tenant goes compute-idle.
+    last_busy: HashSet<u32>,
 }
 
 impl ComputeEnforcer {
@@ -377,7 +381,13 @@ impl ComputeEnforcer {
             planner: CreditPlanner::new(params),
             mem_detached: HashSet::new(),
             ticks: 0,
+            last_busy: HashSet::new(),
         }
+    }
+
+    /// Pids the driver reported active at the last `enforce` poll (one tick lagged).
+    pub fn busy_pids(&self) -> &HashSet<u32> {
+        &self.last_busy
     }
 
     /// Crash recovery, called once at startup before the first tick: the credit
@@ -459,6 +469,7 @@ impl ComputeEnforcer {
 
         // Stage 2: credit fair-share over the memory-active tenants.
         let poll = ctl.poll_active().unwrap_or_default();
+        self.last_busy = poll.iter().filter(|(_, st)| st.active).map(|(pid, _)| *pid).collect();
         let clients: Vec<EnforceClient> = active
             .iter()
             .filter(|c| c.pid != 0 && !self.mem_detached.contains(&c.pid))
