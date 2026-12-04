@@ -156,15 +156,18 @@ fn main() {
     // when a real compute source is driving it.
     let track_idle = arg_str(&args, "--gpusched=").is_some();
 
-    // Optional CPU deprioritization of mux-parked tenants. Off by default; it only ever
-    // acts while the mux is engaged and a tenant is parked, so it is harmless without
-    // --mux, but startup recovery still runs so a prior crash can't strand a pod.
-    let mut cpu_deprio = if args.iter().any(|a| a == "--mux-cpu-deprioritize") {
-        eprintln!("  cpu-depri: ENABLED (parked tenants' cgroup cpu.weight -> 1, restored on un-park)");
+    // Optional CPU throttling of mux-parked tenants via cpu.max. Off by default; it only
+    // ever acts while the mux is engaged and a tenant is parked, so it is harmless
+    // without --mux, but startup recovery still runs so a prior crash can't strand a pod.
+    // --mux-cpu-deprioritize is kept as a deprecated alias of --mux-park-cpu-max.
+    let park_cpu = args.iter().any(|a| a == "--mux-park-cpu-max" || a == "--mux-cpu-deprioritize");
+    let mut cpu_deprio = if park_cpu {
+        let pct = arg_u64(&args, "--mux-park-cpu-pct=").unwrap_or(gpucpd::cpuweight::DEFAULT_PARK_CPU_PCT);
+        eprintln!("  park-cpu:  ENABLED (parked tenants' cgroup cpu.max -> {pct}% of a core, restored on un-park)");
         if multiplexer.is_none() {
-            eprintln!("  cpu-depri: note: no --mux, so nothing is ever parked; recovery only");
+            eprintln!("  park-cpu:  note: no --mux, so nothing is ever parked; recovery only");
         }
-        let mut d = CpuDeprioritizer::new();
+        let mut d = CpuDeprioritizer::new(pct);
         if !shadow {
             d.startup_recover();
         }
