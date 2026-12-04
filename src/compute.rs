@@ -546,6 +546,41 @@ mod tests {
     }
 
     #[test]
+    fn credit_duty_cycle_divides_three_to_one() {
+        // Isolates the runlist-ONLY ratio the CreditPlanner produces (no submission
+        // gate) — the number fury couldn't measure on hardware because the Sentry
+        // gate also divides. A(300):B(100), equal TSGs, both always active. The heavy
+        // tenant keeps running; the light one is duty-cycled off to yield the share.
+        let mut p = CreditPlanner::new(CreditParams::default());
+        let cs = [client(1, 300, false, 1), client(2, 100, false, 1)];
+        let (mut a_det, mut b_det) = (false, false);
+        let (mut a_run, mut b_run, n) = (0u32, 0u32, 1000u32);
+        for _ in 0..n {
+            for c in p.plan(&cs, PERIOD) {
+                match c {
+                    EnforceCmd::Detach { pid: 1 } => a_det = true,
+                    EnforceCmd::Attach { pid: 1 } => a_det = false,
+                    EnforceCmd::Detach { pid: 2 } => b_det = true,
+                    EnforceCmd::Attach { pid: 2 } => b_det = false,
+                    _ => {}
+                }
+            }
+            if !a_det {
+                a_run += 1;
+            }
+            if !b_det {
+                b_run += 1;
+            }
+        }
+        assert!(a_run > b_run, "the heavy-weight tenant runs more ({a_run} vs {b_run})");
+        assert!(b_run > 0 && b_run < n, "the light tenant is duty-cycled, not starved: {b_run}/{n}");
+        // The running-time ratio approximates the 3:1 weight ratio, blunted by the
+        // detach dead band — the same "blunted, not perfect" compression seen on GPUs.
+        let ratio = a_run as f64 / b_run as f64;
+        assert!((1.2..=4.0).contains(&ratio), "runlist-only 3:1 duty ratio = {ratio:.2}");
+    }
+
+    #[test]
     fn lone_tenant_never_detached() {
         let mut p = CreditPlanner::new(CreditParams::default());
         let cs = [client(1, 1, false, 50)];

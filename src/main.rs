@@ -35,7 +35,10 @@ fn main() {
     let shadow = args.iter().any(|a| a == "--shadow");
     let physical = arg_u64(&args, "--physical-mib=").map(|m| m * MIB).unwrap_or(45_486 * MIB);
     let socket = arg_str(&args, "--socket=").unwrap_or_else(default_socket);
-    let interval = Duration::from_millis(arg_u64(&args, "--interval-ms=").unwrap_or(1000));
+    // 100 ms default: the credit params (4 ms quantum, 4 ms detach debt) are tuned
+    // for Go's 100 ms period. A longer period coarsens the detach duty cycle — at
+    // 1000 ms a 3:1 weight ratio measured ~1.7:1 with multi-second on/off swings.
+    let interval = Duration::from_millis(arg_u64(&args, "--interval-ms=").unwrap_or(100));
     let max_ticks = arg_u64(&args, "--ticks="); // None => run forever (daemon)
 
     // Enact is the default: memory is enacted via the P1 gmem SET ioctl

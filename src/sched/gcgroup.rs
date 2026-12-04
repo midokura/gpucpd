@@ -96,7 +96,9 @@ impl Controller {
     /// * `swap_in` — the ONLY path that raises the cap: restore the quota `managed.cap`.
     /// * otherwise — HOLD the previously enforced value (leave the squeeze in place).
     ///
-    /// A group not yet squeezed defaults to its quota `managed.cap`.
+    /// A group not yet squeezed defaults to its quota `managed.cap`. The pod quota is
+    /// the ceiling in every case — including a held squeeze after a re-Hello LOWERED
+    /// `managed.cap` below the held value (`cap == 0` means uncapped, no ceiling).
     pub fn enforced_cap(
         &mut self,
         group: GroupId,
@@ -106,18 +108,16 @@ impl Controller {
         managed: MemSpec,
     ) -> u64 {
         let prev = self.enforced.get(&group).copied().unwrap_or(managed.cap);
-        let next = if evict_bytes > 0 {
-            let mut cap =
-                resident.saturating_sub(evict_bytes).max(managed.floor).max(GMEM_MIN_SQUEEZE_BYTES);
-            if managed.cap != 0 {
-                cap = cap.min(managed.cap); // the pod quota is the ceiling
-            }
-            cap
+        let mut next = if evict_bytes > 0 {
+            resident.saturating_sub(evict_bytes).max(managed.floor).max(GMEM_MIN_SQUEEZE_BYTES)
         } else if swap_in {
             managed.cap
         } else {
             prev // hold the squeeze
         };
+        if managed.cap != 0 {
+            next = next.min(managed.cap);
+        }
         self.enforced.insert(group, next);
         next
     }
@@ -250,6 +250,19 @@ mod tests {
         // A full evict floors at 2 MiB (one UVM root chunk), never 0/1 byte.
         assert_eq!(c.enforced_cap(3, 50 * MIB, false, 50 * MIB, MemSpec { cap: 0, floor: 0 }), GMEM_MIN_SQUEEZE_BYTES);
         assert_eq!(c.enforced_cap(4, 999 * MIB, false, 50 * MIB, MemSpec { cap: 0, floor: 0 }), GMEM_MIN_SQUEEZE_BYTES);
+    }
+
+    #[test]
+    fn enforced_cap_held_value_clamped_to_lowered_quota() {
+        // A re-Hello that LOWERS managed.cap must pull a held squeeze down to the new
+        // quota, not leave it sitting above it (gvisor-fury edge case).
+        let mut c = Controller::new(1000 * MIB);
+        assert_eq!(c.enforced_cap(1, 30 * MIB, false, 100 * MIB, MemSpec { cap: 100 * MIB, floor: 0 }), 70 * MIB);
+        assert_eq!(
+            c.enforced_cap(1, 0, false, 70 * MIB, MemSpec { cap: 50 * MIB, floor: 0 }),
+            50 * MIB,
+            "held value clamps down to the lowered quota"
+        );
     }
 
     #[test]
